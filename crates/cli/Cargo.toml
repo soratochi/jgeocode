@@ -1,0 +1,14 @@
+[package]
+name = "jgeocode-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jgeocode-core = {path = "../core"}
+jgeocode-builder = {path = "../builder"}
+serde_json.workspace = true
+[[bin]]
+name = "jgeocode"
+path = "src/main.rs"

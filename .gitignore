@@ -1,0 +1,7 @@
+/target/
+*.jagc
+/data/
+/raw/
+tmp/
+build_audit.json
+quarantine_coords.jsonl

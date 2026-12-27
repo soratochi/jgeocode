@@ -1,0 +1,8 @@
+{
+  "name": "jgeocode mini_dict（合成テストデータ）",
+  "snapshot": 20261227,
+  "sha256": "773530a5ab7c96b2feeb113a45bdbdb1f622dddd92b7a0db03f898a8c01c83c6",
+  "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/mini_dict",
+  "license": "MIT OR Apache-2.0",
+  "processing": "ABR形式の合成例、E7座標差分化"
+}

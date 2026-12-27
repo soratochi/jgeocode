@@ -1,0 +1,21 @@
+[package]
+name = "jgeocode-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jgeocode-format = {path = "../format"}
+arrayvec.workspace = true
+bitflags.workspace = true
+bytemuck.workspace = true
+memmap2 = {workspace = true, optional = true}
+[features]
+default = ["mmap", "reverse"]
+mmap = ["dep:memmap2"]
+reverse = []
+[dev-dependencies]
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
+jgeocode-builder = {path = "../builder",  default-features = false}
+serde_json.workspace = true

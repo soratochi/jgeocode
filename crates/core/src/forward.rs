@@ -1,0 +1,528 @@
+use super::*;
+use MatchLevel::*;
+use WarningFlags as W;
+use arrayvec::ArrayVec;
+use normalize::*;
+pub const MAX_AMBIGUOUS_CANDIDATES: usize = 16;
+#[derive(Clone, Copy)]
+struct MuniCand {
+    m: u16,
+    end: usize,
+    w: W,
+}
+#[derive(Clone, Copy)]
+struct TownCand {
+    muni: MuniCand,
+    t: Option<u32>,
+    end: usize,
+    street: usize,
+    w: W,
+    bare: bool,
+}
+impl MuniCand {
+    fn alone(self) -> TownCand {
+        TownCand {
+            muni: self,
+            t: None,
+            end: self.end,
+            street: self.end,
+            w: self.w,
+            bare: false,
+        }
+    }
+}
+
+struct Candidates<T, const N: usize> {
+    fixed: ArrayVec<T, N>,
+    overflow: usize,
+}
+impl<T, const N: usize> Candidates<T, N> {
+    fn new() -> Self {
+        Self {
+            fixed: ArrayVec::new(),
+            overflow: 0,
+        }
+    }
+    fn push(&mut self, x: T) {
+        if self.fixed.try_push(x).is_err() {
+            self.overflow += 1
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.fixed.iter()
+    }
+    fn len(&self) -> usize {
+        self.fixed.len() + self.overflow
+    }
+}
+type Towns = Candidates<TownCand, 64>;
+fn source(f: u8) -> CoordSource {
+    match (f & 14) >> 1 {
+        1 => CoordSource::AbrRsdt,
+        2 => CoordSource::AbrBlock,
+        3 => CoordSource::AbrTown,
+        4 => CoordSource::IsjSupplement,
+        5 => CoordSource::ParcelCentroid,
+        _ => CoordSource::None,
+    }
+}
+fn find<T: Ord>(keys: &[T], offsets: &[u32], i: usize, key: T) -> Option<usize> {
+    let r = range(offsets, i)?;
+    let start = r.start;
+    start.checked_add(keys.get(r)?.binary_search(&key).ok()?)
+}
+impl Dict<'_> {
+    pub fn geocode<'i>(&self, input: &'i str) -> GeocodeResult<'i> {
+        self.try_forward(input).unwrap_or(GeocodeResult {
+            status: GeocodeStatus::Unresolved(UnresolvedReason::InvalidDictionary),
+            warnings: W::empty(),
+            input_byte_len: input.len().try_into().unwrap_or(u32::MAX),
+        })
+    }
+    pub fn try_forward<'i>(&self, input: &'i str) -> Result<GeocodeResult<'i>, HeaderError> {
+        let s = Scan::new(input);
+        let mut out = GeocodeResult {
+            status: GeocodeStatus::Unresolved(if s.text.trim().is_empty() {
+                UnresolvedReason::EmptyInput
+            } else {
+                UnresolvedReason::NoMunicipalityMatch
+            }),
+            warnings: s.warnings,
+            input_byte_len: input.len().try_into().unwrap_or(u32::MAX),
+        };
+        self.view()?.search(&s, &mut out);
+        Ok(out)
+    }
+}
+impl View<'_> {
+    fn matches(&self, s: &Scan, m: MuniCand, start: usize, mut emit: impl FnMut(TownCand)) {
+        let Some(&root) = self.roots.get(m.m as usize) else {
+            return;
+        };
+        self.tt.prefixes(root, s.rest(start), |len, _, posts| {
+            let at = start + len;
+            let rest = s.rest(at);
+            for p in posts {
+                let mut w = m.w;
+                if p.entry_flags & IS_ALIAS != 0 {
+                    w |= W::ALIAS_MATCHED
+                }
+                if p.entry_flags & OAZA_OMITTED != 0 {
+                    w |= W::OAZA_OMITTED
+                }
+                if start > m.end {
+                    w |= W::KYOTO_STREET_EXTRACTED
+                }
+                let mut add = |t, end, w, bare| {
+                    if self.parents.get(t as usize) == Some(&m.m) {
+                        emit(TownCand {
+                            muni: m,
+                            t: Some(t),
+                            end,
+                            street: start,
+                            w,
+                            bare,
+                        })
+                    }
+                };
+                if p.entry_flags & CHOME_STEM == 0 {
+                    if !valid(rest) {
+                        w |= W::SUSPICIOUS_BOUNDARY
+                    }
+                    add(p.target_id, at, w, false);
+                } else if let Some(entries) = span(self.chomes, p.target_id, p.chome_count) {
+                    if rest.is_empty() && s.complete(at) {
+                        for e in entries {
+                            add(e.town_idx, at, w, true)
+                        }
+                    } else if let Some((n, size)) = number(rest) {
+                        let end = at + size;
+                        let tail = s.rest(end);
+                        if !s.complete(end) || !(tail.is_empty() || skip(tail, true) > 0) {
+                            continue;
+                        }
+                        for e in entries.iter().filter(|e| e.chome_num as u32 == n) {
+                            add(e.town_idx, end, w | W::CHOME_IMPLICIT_PARSED, false)
+                        }
+                    }
+                }
+            }
+        });
+    }
+    fn towns_for(&self, s: &Scan, m: MuniCand, out: &mut Towns) {
+        // First pass determines dominance without retaining discarded prefixes.
+        let boundary = |start| {
+            let (mut good, mut real, mut longest) = (false, false, 0);
+            self.matches(s, m, start, |c| {
+                if !c.bare {
+                    real = true;
+                    if !c.w.contains(W::SUSPICIOUS_BOUNDARY) {
+                        good = true;
+                        if !c.w.contains(W::CHOME_IMPLICIT_PARSED) {
+                            longest = longest.max(c.end)
+                        }
+                    }
+                }
+            });
+            (good, real, longest)
+        };
+        let mut start = m.end;
+        let mut best = boundary(start);
+        if !best.0
+            && self
+                .names
+                .get(m.m as usize)
+                .is_some_and(|x| x.flags & HAS_KYOTO_TOORINA != 0)
+        {
+            let rest = s.rest(m.end);
+            for (i, _) in rest.char_indices().rev() {
+                if rest.get(..i).is_some_and(street) {
+                    let test = boundary(m.end + i);
+                    if test.0 {
+                        start = m.end + i;
+                        best = test;
+                        break;
+                    }
+                }
+            }
+        }
+        if !best.0 && starts(s.rest(m.end)) {
+            if let Some(&t) = self.empty.get(m.m as usize).filter(|&&t| t != u32::MAX) {
+                out.push(TownCand {
+                    t: Some(t),
+                    ..m.alone()
+                });
+                return;
+            }
+        }
+        // Second pass collects only survivors. Never prune on numeric depth.
+        self.matches(s, m, start, |c| {
+            if (c.bare && best.1) || c.end < best.2 {
+                return;
+            }
+            if !out
+                .iter()
+                .any(|b| b.muni.m == m.m && b.t == c.t && b.end == c.end)
+            {
+                out.push(c)
+            }
+        });
+    }
+    fn search<'i>(&self, s: &Scan<'i>, out: &mut GeocodeResult<'i>) {
+        let mut munis = Candidates::<MuniCand, 32>::new();
+        let mut prefecture = None;
+        let begin = s.text.len() - s.text.trim_start().len();
+        self.mt.prefixes(1, s.rest(begin), |n, f, values| {
+            if f & PREF_ONLY != 0 {
+                prefecture = values.first().map(|&m| MuniCand {
+                    m,
+                    end: begin + n,
+                    w: s.warnings,
+                });
+                return;
+            }
+            let mut w = s.warnings;
+            if f & PREF_OMITTED != 0 {
+                w |= W::PREF_INFERRED
+            }
+            if f & WARD_OMITTED != 0 {
+                w |= W::WARD_INFERRED
+            }
+            if f & GUN_OMITTED != 0 {
+                w |= W::GUN_OMITTED
+            }
+            let mut end = begin + n;
+            if s.rest(end).starts_with(' ') {
+                end += 1
+            }
+            for &m in values {
+                if self.lg.get(m as usize).is_some() {
+                    munis.push(MuniCand { m, end, w })
+                }
+            }
+        });
+        if munis.overflow > 0 {
+            out.warnings |= munis.iter().fold(
+                W::PREF_INFERRED | W::GUN_OMITTED | W::WARD_INFERRED,
+                |w, m| w & m.w,
+            );
+            out.status = GeocodeStatus::Ambiguous(Box::new(AmbiguousDetail {
+                reason: AmbiguityReason::MultipleMunicipalities,
+                total_candidate_count: munis.len().try_into().unwrap_or(u16::MAX),
+                raw_input: s.raw,
+                candidates: munis
+                    .iter()
+                    .take(MAX_AMBIGUOUS_CANDIDATES)
+                    .filter_map(|m| self.resolve(s, m.alone()))
+                    .collect(),
+            }));
+            return;
+        }
+        let mut all = Towns::new();
+        for &m in munis.iter() {
+            // An explicit ward closes the city-only omission branch, including sibling wards.
+            if m.w.contains(W::WARD_INFERRED)
+                && munis
+                    .iter()
+                    .any(|v| v.end > m.end && !v.w.contains(W::WARD_INFERRED))
+            {
+                continue;
+            }
+            self.towns_for(s, m, &mut all)
+        }
+        if all.len() == 0 {
+            for &m in munis.iter() {
+                if !munis
+                    .iter()
+                    .any(|v| (v.m == m.m || m.w.contains(W::WARD_INFERRED)) && v.end > m.end)
+                {
+                    all.push(m.alone())
+                }
+            }
+        }
+        let Some(&first) = all.iter().next() else {
+            if let Some(mut a) = prefecture.and_then(|m| self.resolve(s, m.alone())) {
+                a.resolved.match_level = Prefecture;
+                a.resolved.lg_code = 0;
+                a.resolved.muni_idx = u16::MAX;
+                out.status = GeocodeStatus::Resolved(a.resolved);
+                out.warnings |= W::MUNI_NOT_FOUND
+            }
+            return;
+        };
+        if all.len() == 1 && !first.bare {
+            if let Some(a) = self.resolve(s, first) {
+                out.status = GeocodeStatus::Resolved(a.resolved);
+                out.warnings = a.warnings
+            }
+            return;
+        }
+        let reason = if all.iter().any(|x| x.muni.m != first.muni.m) {
+            AmbiguityReason::MultipleMunicipalities
+        } else if all.iter().any(|c| c.w.contains(W::ALIAS_MATCHED)) {
+            AmbiguityReason::AliasCollision
+        } else {
+            AmbiguityReason::MultipleTowns
+        };
+        out.warnings |= all.iter().fold(
+            W::PREF_INFERRED | W::WARD_INFERRED | W::GUN_OMITTED | W::OAZA_OMITTED,
+            |w, x| w & x.w,
+        );
+        out.status = GeocodeStatus::Ambiguous(Box::new(AmbiguousDetail {
+            reason,
+            total_candidate_count: all.len().try_into().unwrap_or(u16::MAX),
+            candidates: all
+                .iter()
+                .take(MAX_AMBIGUOUS_CANDIDATES)
+                .filter_map(|&c| self.resolve(s, c))
+                .collect(),
+            raw_input: s.raw,
+        }))
+    }
+    fn resolve<'i>(&self, s: &Scan<'i>, c: TownCand) -> Option<AmbiguousCandidate<'i>> {
+        let m = c.muni.m as usize;
+        let mut w = c.w;
+        let mut a = ResolvedAddress {
+            match_level: Municipality,
+            address_system: AddressSystem::Unknown,
+            pref_code: *self.pref.get(m)?,
+            lg_code: *self.lg.get(m)?,
+            muni_idx: c.muni.m,
+            town_idx: c.t,
+            machiaza_id: None,
+            block_num: None,
+            block_sub: None,
+            rsdt_num: None,
+            rsdt_sub: None,
+            coord: None,
+            coord_source: CoordSource::None,
+            matched_raw: "",
+            residual: "",
+            street_prefix: if c.street > c.muni.end {
+                s.raw.get(s.pos(c.muni.end)..s.pos(c.street))
+            } else {
+                None
+            },
+        };
+        let mut end = c.end;
+        if let Some(t) = c.t {
+            let t = t as usize;
+            let f = *self.flags.get(t)?;
+            a.match_level = Town;
+            a.machiaza_id = Some(MachiazaId(*self.ids.get(t)?));
+            a.coord_source = source(f);
+            if a.coord_source != CoordSource::None {
+                a.coord = Some(CoordE7 {
+                    lat_e7: *self.lat.get(t)?,
+                    lon_e7: *self.lon.get(t)?,
+                })
+            }
+            a.address_system = if f & 1 == 1 {
+                AddressSystem::JukyoHyoji
+            } else {
+                AddressSystem::Chiban
+            };
+            if !c.bare {
+                end += skip(s.rest(end), true);
+                self.numbers(s, t, &mut end, &mut a, &mut w)
+            }
+            if a.coord.is_none() {
+                w |= W::COORD_MISSING
+            }
+            if a.coord_source == CoordSource::IsjSupplement {
+                w |= W::COORD_SUPPLEMENTED
+            }
+        }
+        let p = s.pos(end);
+        a.matched_raw = s.raw.get(..p)?;
+        a.residual = s.raw.get(p..)?;
+        Some(AmbiguousCandidate {
+            resolved: a,
+            warnings: w,
+        })
+    }
+    fn numbers(&self, s: &Scan, t: usize, end: &mut usize, a: &mut ResolvedAddress, w: &mut W) {
+        let read = |pos: usize| {
+            let rest = s.rest(pos);
+            let (n, len) = number(rest)?;
+            let next = pos + len;
+            if !s.complete(next) {
+                return None;
+            }
+            if !rest.starts_with(|c: char| c.is_ascii_digit())
+                && !s.rest(next).is_empty()
+                && skip(s.rest(next), false) == 0
+            {
+                return None;
+            }
+            Some((n, next))
+        };
+        if !starts(s.rest(*end)) {
+            return;
+        }
+        let Some((main, mut next)) = read(*end) else {
+            *w |= W::BLOCK_NOT_FOUND;
+            return;
+        };
+        let building = |pos| {
+            ["号室", "号館", "番館", "号棟", "番棟"]
+                .iter()
+                .any(|suffix| s.rest(pos).starts_with(suffix))
+        };
+        if building(next) {
+            *w |= W::SUSPICIOUS_BOUNDARY | W::TRAILING_NUMERIC_RESIDUAL;
+            return;
+        }
+        let mut sub = 0u16;
+        let mut after = next + skip(s.rest(next), false);
+        let separate =
+            s.rest(next).starts_with([' ', '号']) || read(after).is_some_and(|(_, p)| building(p));
+        if a.address_system == AddressSystem::Chiban
+            && after > next
+            && starts(s.rest(after))
+            && separate
+        {
+            *w |= W::TRAILING_NUMERIC_RESIDUAL;
+            if find(self.bk, self.blocks, t, u64::from(main) << 16).is_none() {
+                *w |= W::BLOCK_NOT_FOUND;
+                *end = after;
+                return;
+            }
+        }
+        if a.address_system == AddressSystem::Chiban
+            && after > next
+            && starts(s.rest(after))
+            && !separate
+        {
+            let Some((b, p)) = read(after).and_then(|(n, p)| Some((u16::try_from(n).ok()?, p)))
+            else {
+                *w |= W::BLOCK_NOT_FOUND;
+                return;
+            };
+            sub = b;
+            next = p;
+            after = next + skip(s.rest(next), false)
+        }
+        let key = (u64::from(main) << 16) | u64::from(sub);
+        let Some(b) = find(self.bk, self.blocks, t, key) else {
+            *w |= W::BLOCK_NOT_FOUND;
+            return;
+        };
+        a.match_level = Block;
+        a.block_num = Some(main);
+        a.block_sub = (sub != 0).then_some(sub);
+        self.point(a, b, self.bf, self.by, self.bx, 10);
+        *end = after;
+        if after == next || !starts(s.rest(after)) {
+            return;
+        }
+        if a.address_system != AddressSystem::JukyoHyoji || separate {
+            *w |= W::TRAILING_NUMERIC_RESIDUAL;
+            return;
+        }
+        let Some((n, p)) = read(after).filter(|(n, _)| *n < 1 << 20) else {
+            *w |= W::RSDT_NOT_FOUND;
+            return;
+        };
+        let mut p = p;
+        let i = if let Some(i) = find(self.rk, self.addresses, b, n << 12) {
+            i
+        } else {
+            // A registered main number takes precedence over a possible room suffix.
+            let step = skip(s.rest(p), false);
+            let branch = read(p + step).filter(|(sub, _)| {
+                step > 0 && *sub > 0 && *sub < 4096 && !s.rest(p).starts_with(['号', ' '])
+            });
+            let Some((sub, end_sub, i)) = branch.and_then(|(sub, pos)| {
+                Some((sub, pos, find(self.rk, self.addresses, b, (n << 12) | sub)?))
+            }) else {
+                *w |= W::RSDT_NOT_FOUND;
+                return;
+            };
+            a.rsdt_sub = Some(sub as u16);
+            p = end_sub;
+            i
+        };
+        a.match_level = Rsdt;
+        a.rsdt_num = Some(n);
+        self.point(a, i, self.rf, self.ry, self.rx, 1);
+        *end = p + skip(s.rest(p), false);
+        if s.rest(*end).starts_with(' ') {
+            *end += 1
+        }
+        if starts(s.rest(*end)) {
+            *w |= W::TRAILING_NUMERIC_RESIDUAL
+        }
+    }
+    fn point(
+        &self,
+        a: &mut ResolvedAddress,
+        i: usize,
+        flags: &[u8],
+        y: &[i16],
+        x: &[i16],
+        scale: i32,
+    ) {
+        let f = flags.get(i).copied().unwrap_or(0);
+        a.coord_source = source(f);
+        a.coord = (|| {
+            let p = if f & 1 != 0 {
+                CoordE7 {
+                    lat_e7: 0,
+                    lon_e7: 0,
+                }
+            } else {
+                a.coord?
+            };
+            decode_coord_e7(
+                p.lat_e7,
+                p.lon_e7,
+                f,
+                *y.get(i)?,
+                *x.get(i)?,
+                scale,
+                self.overflow,
+            )
+        })();
+    }
+}
