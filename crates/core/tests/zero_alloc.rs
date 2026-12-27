@@ -84,10 +84,13 @@ fn zero_alloc() {
         "京都市中京区河原町通三条上る東入恵比須町424",
         "小笠原村106160-2048",
         "札幌市中央区北1西2-3-4",
+        "東京都新宿区西新宿",
         &long,
     ] {
         assert!(matches!(d.geocode(addr).status, GeocodeStatus::Resolved(_)));
-        let expected = if addr.contains("新宿") {
+        let expected = if addr.ends_with("西新宿") {
+            MatchLevel::Municipality
+        } else if addr.contains("新宿") {
             MatchLevel::Rsdt
         } else {
             MatchLevel::Block

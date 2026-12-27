@@ -124,17 +124,53 @@ fn coord(a: Option<i32>, b: Option<i32>) -> Result<Option<CoordE7>> {
     }
 }
 fn muni_keys(k: &mut Keys<u16>, r: &Row, m: u16) {
-    let full = format!("{}{}{}", r.county, r.city, r.ward);
-    k.add(format!("{}{full}", r.pref), 0, m);
-    k.add(full, PREF_OMITTED, m);
-    if !r.county.is_empty() {
-        k.add(format!("{}{}", r.pref, r.city), GUN_OMITTED, m);
-        k.add(r.city.clone(), GUN_OMITTED | PREF_OMITTED, m)
+    // Only administrative boundaries may introduce optional spaces.
+    for pref in [true, false] {
+        for county in [true, false] {
+            if !county && r.county.is_empty() {
+                continue;
+            }
+            for ward in [true, false] {
+                if !ward && r.ward.is_empty() {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                let mut flags = 0;
+                if pref {
+                    parts.push(&r.pref)
+                } else {
+                    flags |= PREF_OMITTED
+                }
+                if county {
+                    if !r.county.is_empty() {
+                        parts.push(&r.county)
+                    }
+                } else {
+                    flags |= GUN_OMITTED
+                }
+                parts.push(&r.city);
+                if ward {
+                    if !r.ward.is_empty() {
+                        parts.push(&r.ward)
+                    }
+                } else {
+                    flags |= WARD_OMITTED
+                }
+                for mask in 0..(1 << (parts.len() - 1)) {
+                    let mut key = String::new();
+                    for (i, p) in parts.iter().enumerate() {
+                        if i > 0 && mask & (1 << (i - 1)) != 0 {
+                            key.push(' ')
+                        }
+                        key.push_str(p)
+                    }
+                    k.add(key, flags, m)
+                }
+            }
+        }
     }
     if !r.ward.is_empty() {
-        k.add(r.ward.clone(), PREF_OMITTED, m);
-        k.add(r.city.clone(), PREF_OMITTED | WARD_OMITTED, m);
-        k.add(format!("{}{}", r.pref, r.city), WARD_OMITTED, m)
+        k.add(r.ward.clone(), PREF_OMITTED, m)
     }
 }
 fn kanji(n: u16) -> String {
@@ -202,7 +238,12 @@ pub struct Build {
 }
 pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
     let dir = dir.as_ref();
-    let mut source: Value = serde_json::from_slice(&fs::read(dir.join("source.json"))?)?;
+    let raw_source = fs::read(dir.join("source.json"))?;
+    let mut source: Value = serde_json::from_slice(
+        raw_source
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&raw_source),
+    )?;
     for field in ["name", "url", "license", "processing"] {
         if source[field].as_str().is_none_or(str::is_empty) {
             return Err("missing attribution".into());
@@ -212,7 +253,7 @@ pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
     let raw = fs::read(dir.join("abr.csv"))?;
     let hash = format!("{:x}", Sha256::digest(&raw));
     if source["sha256"].as_str().is_some_and(|h| h != hash) {
-        return Err("source hash mismatch".into());
+        return Err("abr.csv の SHA-256 が source.json の値と一致しません".into());
     }
     source["sha256"] = json!(hash);
     let mut reader = csv::Reader::from_reader(raw.as_slice());

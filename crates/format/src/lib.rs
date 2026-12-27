@@ -178,7 +178,16 @@ pub enum HeaderError {
 }
 impl std::fmt::Display for HeaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        f.write_str(match self {
+            InvalidMagic => "辞書の識別子が正しくありません",
+            CrcMismatch => "辞書ヘッダの CRC32 が一致しません",
+            ContentHashMismatch => "辞書の内容が破損しています (ContentHashMismatch)",
+            Bounds => "辞書のサイズまたは列範囲が不正です",
+            Alignment => "辞書のデータ配置が不正です",
+            Unsupported => "未対応の辞書形式です",
+            InvalidCsr => "辞書の階層索引が不正です",
+            InvalidIndex => "辞書の索引または座標が不正です",
+        })
     }
 }
 impl std::error::Error for HeaderError {}
@@ -324,7 +333,14 @@ pub fn comparison_char(c: char, space: bool) -> Option<char> {
     let c = match c {
         '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from_u32(c as u32 - 0xfee0)?,
         ' ' | '　' | '\t' => return (!space).then_some(' '),
-        '\u{200b}' | '\u{feff}' => return None,
+        '\u{200b}'..='\u{200f}'
+        | '\u{feff}'
+        | '\u{2060}'
+        | '\u{ad}'
+        | '\u{180e}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{fe0f}' => return None,
         c if c.is_control() => return None,
         _ => c,
     };

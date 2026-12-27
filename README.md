@@ -22,6 +22,19 @@ cargo test --workspace
 
 ## 利用上の注意
 
+### Phase 1.1 の CLI
+
+日常の高速実行では `forward` と `attribution` は `Dict::open()` を使う。ヘッダとディレクトリだけを検査するため、本文の破損を検出できず誤った結果が返る場合がある。初回利用時や更新後の破損検証には `jgeocode verify` または `--verify` を使う。これらは `open_verified()` で本文ハッシュと構造を検証し、異常時は終了コード 1 を返す。旧辞書では空白入り行政キーが不足するため再ビルドを推奨する。
+
+```sh
+jgeocode forward --verify --json mini.jagc "東京都 新宿区 西新宿 2-8-1"
+jgeocode attribution --verify mini.jagc
+jgeocode verify mini.jagc
+jgeocode reverse mini.jagc 35.69 139.69
+```
+
+`forward` の通常表示は従来の Rust 形式。`--json` は status、warnings、input_byte_len と結果を出力し、自治体コード・町字 ID は先頭ゼロを保持する文字列にする。曖昧時は全候補数と順位付き候補を返す。先頭候補も確定扱いにしない。実在する無丁目町字がない語幹単独入力は自治体止まりとし、語幹を残余に保持する。未一致の後続区切りや空白は matched_raw と residual の間に残る場合がある。
+
 監査修正前の試作辞書はルートマーカーと都道府県キーが異なるため、上の build コマンドで再生成する。監査修正後のルートは check = 0、空きノードは u32::MAX。CSR のオフセットは空の子範囲を許すため非減少、各親の範囲内の検索キーは狭義増加とする。
 
 辞書の列読取エラーと通常の住所未一致を区別するには `Dict::try_forward` を使う。互換 API の `geocode` では列読取エラーを `UnresolvedReason::InvalidDictionary` として返す。構造全体の検証は初回の `open_verified` で行う。自治体候補が 32 件を超えた場合は自治体の曖昧結果を返す。町字候補は有効な境界を決定した後で収集し、64 件を超えても候補用バッファを拡張しない。

@@ -37,7 +37,12 @@ fn forward_golden() {
                     a.street_prefix,
                     "{line}"
                 );
-                assert_eq!(format!("{}{}", a.matched_raw, a.residual), input);
+                assert!(input.starts_with(a.matched_raw) && input.ends_with(a.residual));
+                assert!(
+                    input[a.matched_raw.len()..input.len() - a.residual.len()]
+                        .chars()
+                        .all(|c| c.is_whitespace() || "-－‐ーのノ–—−―‑ｰ﹣‒之".contains(c))
+                );
                 "Resolved"
             }
             GeocodeStatus::Ambiguous(a) => {

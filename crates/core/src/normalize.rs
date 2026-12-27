@@ -146,7 +146,12 @@ pub fn street(s: &str) -> bool {
         "西入ル",
     ]
     .iter()
-    .any(|x| base.ends_with(x))
+    .any(|x| {
+        base.strip_suffix(x).is_some_and(|name| {
+            name.chars()
+                .any(|c| c.is_alphabetic() && !digit(c) && !"万億兆".contains(c))
+        })
+    })
 }
 #[cfg(test)]
 mod tests {

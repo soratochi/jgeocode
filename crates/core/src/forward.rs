@@ -17,7 +17,6 @@ struct TownCand {
     end: usize,
     street: usize,
     w: W,
-    bare: bool,
 }
 impl MuniCand {
     fn alone(self) -> TownCand {
@@ -27,7 +26,6 @@ impl MuniCand {
             end: self.end,
             street: self.end,
             w: self.w,
-            bare: false,
         }
     }
 }
@@ -54,6 +52,36 @@ impl<T, const N: usize> Candidates<T, N> {
     fn len(&self) -> usize {
         self.fixed.len() + self.overflow
     }
+}
+fn rank(
+    c: &AmbiguousCandidate,
+) -> (
+    std::cmp::Reverse<MatchLevel>,
+    bool,
+    u32,
+    u32,
+    Option<MachiazaId>,
+) {
+    let a = &c.resolved;
+    (
+        std::cmp::Reverse(a.match_level),
+        c.warnings.intersects(
+            W::SUSPICIOUS_BOUNDARY
+                | W::BLOCK_NOT_FOUND
+                | W::RSDT_NOT_FOUND
+                | W::TRAILING_NUMERIC_RESIDUAL
+                | W::COORD_MISSING,
+        ),
+        c.warnings.bits().count_ones(),
+        a.lg_code,
+        a.machiaza_id,
+    )
+}
+fn ranked<'i>(items: impl Iterator<Item = AmbiguousCandidate<'i>>) -> Vec<AmbiguousCandidate<'i>> {
+    let mut v: Vec<_> = items.collect();
+    v.sort_by_key(rank);
+    v.truncate(MAX_AMBIGUOUS_CANDIDATES);
+    v
 }
 type Towns = Candidates<TownCand, 64>;
 fn source(f: u8) -> CoordSource {
@@ -99,72 +127,98 @@ impl View<'_> {
         let Some(&root) = self.roots.get(m.m as usize) else {
             return;
         };
-        self.tt.prefixes(root, s.rest(start), |len, _, posts| {
-            let at = start + len;
-            let rest = s.rest(at);
-            for p in posts {
-                let mut w = m.w;
-                if p.entry_flags & IS_ALIAS != 0 {
-                    w |= W::ALIAS_MATCHED
-                }
-                if p.entry_flags & OAZA_OMITTED != 0 {
-                    w |= W::OAZA_OMITTED
-                }
-                if start > m.end {
-                    w |= W::KYOTO_STREET_EXTRACTED
-                }
-                let mut add = |t, end, w, bare| {
-                    if self.parents.get(t as usize) == Some(&m.m) {
-                        emit(TownCand {
-                            muni: m,
-                            t: Some(t),
-                            end,
-                            street: start,
-                            w,
-                            bare,
-                        })
-                    }
-                };
-                if p.entry_flags & CHOME_STEM == 0 {
-                    if !valid(rest) {
-                        w |= W::SUSPICIOUS_BOUNDARY
-                    }
-                    add(p.target_id, at, w, false);
-                } else if let Some(entries) = span(self.chomes, p.target_id, p.chome_count) {
-                    if rest.is_empty() && s.complete(at) {
-                        for e in entries {
-                            add(e.town_idx, at, w, true)
-                        }
-                    } else if let Some((n, size)) = number(rest) {
-                        let end = at + size;
-                        let tail = s.rest(end);
-                        if !s.complete(end) || !(tail.is_empty() || skip(tail, true) > 0) {
-                            continue;
-                        }
-                        for e in entries.iter().filter(|e| e.chome_num as u32 == n) {
-                            add(e.town_idx, end, w | W::CHOME_IMPLICIT_PARSED, false)
-                        }
-                    }
+        // Only shorten the jo number in a Hokkaido directional prefix.
+        let text = s.rest(start);
+        let mut key = arrayvec::ArrayString::<MAX_ADDR_SCAN_BYTES>::new();
+        let mut removed = 0;
+        if self
+            .names
+            .get(m.m as usize)
+            .is_some_and(|n| n.flags & HAS_HOKKAIDO_JO != 0)
+            && text.starts_with(['北', '南', '東', '西'])
+        {
+            if let Some(tail) = text.get(3..) {
+                let short = tail.trim_start_matches('0');
+                if short.starts_with(|c: char| c.is_ascii_digit()) {
+                    removed = tail.len() - short.len();
+                    key.push_str(text.get(..3).unwrap_or_default());
+                    key.push_str(short);
                 }
             }
-        });
+        }
+        self.tt.prefixes(
+            root,
+            if removed > 0 { key.as_str() } else { text },
+            |len, _, posts| {
+                let len = len + removed;
+                let at = start + len;
+                let rest = s.rest(at);
+                for p in posts {
+                    let mut w = m.w;
+                    if p.entry_flags & IS_ALIAS != 0 {
+                        w |= W::ALIAS_MATCHED
+                    }
+                    if p.entry_flags & OAZA_OMITTED != 0 {
+                        w |= W::OAZA_OMITTED
+                    }
+                    if start > m.end {
+                        w |= W::KYOTO_STREET_EXTRACTED
+                    }
+                    let mut add = |t, end, w| {
+                        if self.parents.get(t as usize) == Some(&m.m) {
+                            emit(TownCand {
+                                muni: m,
+                                t: Some(t),
+                                end,
+                                street: start,
+                                w,
+                            })
+                        }
+                    };
+                    if p.entry_flags & CHOME_STEM == 0 {
+                        if !valid(rest) {
+                            w |= W::SUSPICIOUS_BOUNDARY
+                        }
+                        add(p.target_id, at, w);
+                    } else if let Some(entries) = span(self.chomes, p.target_id, p.chome_count) {
+                        let pos = at + usize::from(rest.starts_with(' '));
+                        if let Some((n, size)) = number(s.rest(pos)) {
+                            let mut end = pos + size;
+                            if s.rest(end).starts_with("丁目") {
+                                end += "丁目".len();
+                                if !valid(s.rest(end)) {
+                                    w |= W::SUSPICIOUS_BOUNDARY
+                                }
+                            } else {
+                                if !s.complete(end)
+                                    || !(s.rest(end).is_empty() || skip(s.rest(end), true) > 0)
+                                {
+                                    continue;
+                                }
+                                w |= W::CHOME_IMPLICIT_PARSED
+                            }
+                            for e in entries.iter().filter(|e| e.chome_num as u32 == n) {
+                                add(e.town_idx, end, w)
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
     fn towns_for(&self, s: &Scan, m: MuniCand, out: &mut Towns) {
         // First pass determines dominance without retaining discarded prefixes.
         let boundary = |start| {
-            let (mut good, mut real, mut longest) = (false, false, 0);
+            let (mut good, mut longest) = (false, 0);
             self.matches(s, m, start, |c| {
-                if !c.bare {
-                    real = true;
-                    if !c.w.contains(W::SUSPICIOUS_BOUNDARY) {
-                        good = true;
-                        if !c.w.contains(W::CHOME_IMPLICIT_PARSED) {
-                            longest = longest.max(c.end)
-                        }
+                if !c.w.contains(W::SUSPICIOUS_BOUNDARY) {
+                    good = true;
+                    if !c.w.contains(W::CHOME_IMPLICIT_PARSED) {
+                        longest = longest.max(c.end)
                     }
                 }
             });
-            (good, real, longest)
+            (good, longest)
         };
         let mut start = m.end;
         let mut best = boundary(start);
@@ -177,9 +231,10 @@ impl View<'_> {
             let rest = s.rest(m.end);
             for (i, _) in rest.char_indices().rev() {
                 if rest.get(..i).is_some_and(street) {
-                    let test = boundary(m.end + i);
+                    let next = m.end + i + usize::from(s.rest(m.end + i).starts_with(' '));
+                    let test = boundary(next);
                     if test.0 {
-                        start = m.end + i;
+                        start = next;
                         best = test;
                         break;
                     }
@@ -197,14 +252,25 @@ impl View<'_> {
         }
         // Second pass collects only survivors. Never prune on numeric depth.
         self.matches(s, m, start, |c| {
-            if (c.bare && best.1) || c.end < best.2 {
+            if c.end < best.1 {
                 return;
             }
             if !out
                 .iter()
                 .any(|b| b.muni.m == m.m && b.t == c.t && b.end == c.end)
             {
-                out.push(c)
+                // Keep the best bounded window even when a later match ranks first.
+                if out.fixed.is_full() {
+                    let score = |x: &TownCand| self.resolve(s, *x).as_ref().map(rank);
+                    if let Some(worst) = out.fixed.iter_mut().max_by_key(|x| score(x)) {
+                        if score(&c) < score(worst) {
+                            *worst = c
+                        }
+                    }
+                    out.overflow += 1;
+                } else {
+                    out.push(c)
+                }
             }
         });
     }
@@ -237,7 +303,18 @@ impl View<'_> {
             }
             for &m in values {
                 if self.lg.get(m as usize).is_some() {
-                    munis.push(MuniCand { m, end, w })
+                    let candidate = MuniCand { m, end, w };
+                    if munis.fixed.is_full() {
+                        let score = |x: &MuniCand| self.resolve(s, x.alone()).as_ref().map(rank);
+                        if let Some(worst) = munis.fixed.iter_mut().max_by_key(|x| score(x)) {
+                            if score(&candidate) < score(worst) {
+                                *worst = candidate
+                            }
+                        }
+                        munis.overflow += 1
+                    } else {
+                        munis.push(candidate)
+                    }
                 }
             }
         });
@@ -250,11 +327,7 @@ impl View<'_> {
                 reason: AmbiguityReason::MultipleMunicipalities,
                 total_candidate_count: munis.len().try_into().unwrap_or(u16::MAX),
                 raw_input: s.raw,
-                candidates: munis
-                    .iter()
-                    .take(MAX_AMBIGUOUS_CANDIDATES)
-                    .filter_map(|m| self.resolve(s, m.alone()))
-                    .collect(),
+                candidates: ranked(munis.iter().filter_map(|m| self.resolve(s, m.alone()))),
             }));
             return;
         }
@@ -290,7 +363,7 @@ impl View<'_> {
             }
             return;
         };
-        if all.len() == 1 && !first.bare {
+        if all.len() == 1 {
             if let Some(a) = self.resolve(s, first) {
                 out.status = GeocodeStatus::Resolved(a.resolved);
                 out.warnings = a.warnings
@@ -311,11 +384,7 @@ impl View<'_> {
         out.status = GeocodeStatus::Ambiguous(Box::new(AmbiguousDetail {
             reason,
             total_candidate_count: all.len().try_into().unwrap_or(u16::MAX),
-            candidates: all
-                .iter()
-                .take(MAX_AMBIGUOUS_CANDIDATES)
-                .filter_map(|&c| self.resolve(s, c))
-                .collect(),
+            candidates: ranked(all.iter().filter_map(|&c| self.resolve(s, c))),
             raw_input: s.raw,
         }))
     }
@@ -339,7 +408,9 @@ impl View<'_> {
             matched_raw: "",
             residual: "",
             street_prefix: if c.street > c.muni.end {
-                s.raw.get(s.pos(c.muni.end)..s.pos(c.street))
+                s.raw
+                    .get(s.pos(c.muni.end)..s.pos(c.street))
+                    .map(str::trim_end)
             } else {
                 None
             },
@@ -362,7 +433,7 @@ impl View<'_> {
             } else {
                 AddressSystem::Chiban
             };
-            if !c.bare {
+            {
                 end += skip(s.rest(end), true);
                 self.numbers(s, t, &mut end, &mut a, &mut w)
             }
@@ -374,7 +445,18 @@ impl View<'_> {
             }
         }
         let p = s.pos(end);
-        a.matched_raw = s.raw.get(..p)?;
+        // A connector skipped after a match is a gap. Never trim the
+        // registered name itself (e.g. a terminal prolonged sound mark).
+        let matched = if end > c.end {
+            c.end
+                + s.text
+                    .get(c.end..end)?
+                    .trim_end_matches(|ch| separator(ch) || ch == '之')
+                    .len()
+        } else {
+            s.text.get(..end)?.trim_end_matches(' ').len()
+        };
+        a.matched_raw = s.raw.get(..s.pos(matched))?;
         a.residual = s.raw.get(p..)?;
         Some(AmbiguousCandidate {
             resolved: a,
@@ -405,9 +487,14 @@ impl View<'_> {
             return;
         };
         let building = |pos| {
-            ["号室", "号館", "番館", "号棟", "番棟"]
-                .iter()
-                .any(|suffix| s.rest(pos).starts_with(suffix))
+            [
+                "号室", "号館", "番館", "号棟", "番棟", "番街", "階", "棟", "室", "丁目",
+            ]
+            .iter()
+            .any(|suffix| s.rest(pos).starts_with(suffix))
+                || s.rest(pos).starts_with(|c: char| {
+                    c.is_ascii_alphabetic() || matches!(c,'ァ'..='ヿ'|'ｦ'..='ﾟ') && !separator(c)
+                })
         };
         if building(next) {
             *w |= W::SUSPICIOUS_BOUNDARY | W::TRAILING_NUMERIC_RESIDUAL;
@@ -415,8 +502,12 @@ impl View<'_> {
         }
         let mut sub = 0u16;
         let mut after = next + skip(s.rest(next), false);
-        let separate =
-            s.rest(next).starts_with([' ', '号']) || read(after).is_some_and(|(_, p)| building(p));
+        let separate = s.rest(next).starts_with([' ', '号'])
+            || read(after).is_some_and(|(_, p)| {
+                building(p)
+                    || (a.address_system == AddressSystem::JukyoHyoji
+                        && s.rest(p).starts_with('番'))
+            });
         if a.address_system == AddressSystem::Chiban
             && after > next
             && starts(s.rest(after))

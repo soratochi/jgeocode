@@ -28,7 +28,7 @@ fn ambiguity_and_depth() {
             .collect::<Vec<_>>(),
         [Block, Town]
     );
-    for input in ["新宿区西新宿", "北山村試験町2-8-1", "京都市中京区亀屋町1"] {
+    for input in ["北山村試験町2-8-1", "京都市中京区亀屋町1"] {
         let GeocodeStatus::Ambiguous(a) = d.geocode(input).status else {
             panic!("{input}")
         };
@@ -138,7 +138,12 @@ fn unicode_offsets() {
         let GeocodeStatus::Resolved(a) = d.geocode(&input).status else {
             panic!()
         };
-        assert_eq!(input.get(a.matched_raw.len()..), Some(a.residual));
+        assert_eq!(
+            input
+                .get(a.matched_raw.len()..)
+                .and_then(|tail| tail.strip_prefix(' ')),
+            Some(a.residual)
+        );
         assert_eq!(a.match_level, Rsdt);
     }
     let long = format!("東京都新宿区西新宿2-8-1 {}", "🙂\u{301}ー".repeat(5000));
