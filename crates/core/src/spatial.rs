@@ -1,0 +1,185 @@
+use super::*;
+pub(super) struct Spatial<'a> {
+    pub l1: &'a [u32],
+    pub l2: &'a [u32],
+    pub cells: &'a [BoundaryCellHeader],
+    pub polys: &'a [BoundaryPolyHeader],
+    pub rings: &'a [BoundaryRing],
+    pub vertices: &'a [VertexI16],
+    pub index: Option<&'a [RevMuniIndex]>,
+    pub nodes: &'a [FlatRTreeNode],
+    pub points: &'a [RevPoint],
+}
+pub(super) fn at<T>(s: &[T], i: usize) -> Result<&T, HeaderError> {
+    s.get(i).ok_or(Bounds)
+}
+pub(super) fn owner(offsets: &[u32], id: u32) -> Result<usize, HeaderError> {
+    let i = offsets
+        .partition_point(|&x| x <= id)
+        .checked_sub(1)
+        .ok_or(Bounds)?;
+    if i + 1 >= offsets.len() {
+        return Err(Bounds);
+    }
+    Ok(i)
+}
+impl<'a> Spatial<'a> {
+    pub fn read(d: &'a Indexed<'_>) -> Result<Option<Self>, HeaderError> {
+        let present = |k: SectionKind| d.sections.get(k as usize).is_some_and(Option::is_some);
+        if ![GridL1, GridL2, BoundaryGeom].into_iter().all(present) {
+            return Ok(None);
+        }
+        let g = d.section(BoundaryGeom)?;
+        let mut s = Self {
+            l1: column(d.section(GridL1)?, 0)?,
+            l2: column(d.section(GridL2)?, 0)?,
+            cells: column(g, 0)?,
+            polys: column(g, 1)?,
+            rings: column(g, 2)?,
+            vertices: column(g, 3)?,
+            index: None,
+            nodes: &[],
+            points: &[],
+        };
+        if present(RevPoints) {
+            let p = d.section(RevPoints)?;
+            s.index = Some(column(p, 0)?);
+            s.nodes = column(p, 1)?;
+            s.points = column(p, 2)?
+        }
+        Ok(Some(s))
+    }
+    pub fn verify(&self, v: &View<'_>) -> Result<(), HeaderError> {
+        let check = |ok| if ok { Ok(()) } else { Err(InvalidIndex) };
+        let valid = |m: u16| m == u16::MAX || (m as usize) < v.lg.len();
+        check(self.l1.len() == L1_ROWS * L1_COLS && self.l2.len() % 256 == 0)?;
+        for (grid, count) in [(self.l1, self.l2.len() / 256), (self.l2, self.cells.len())] {
+            for &c in grid {
+                check(match c & TAG_MASK {
+                    TAG_SEA => c == 0,
+                    TAG_INLAND => {
+                        valid(c as u16)
+                            && c & 0x1fff0000 == 0
+                            && (c as u16 != MUNI_IDX_UNDETERMINED || c & CELL_FLAG_MARGIN == 0)
+                    }
+                    TAG_MIXED => ((c & !TAG_MASK) as usize) < count,
+                    _ => false,
+                })?
+            }
+        }
+        for c in self.cells {
+            let ps = span(self.polys, c.poly_offset, c.poly_count).ok_or(Bounds)?;
+            check(!ps.is_empty() && ps.is_sorted_by_key(|p| p.flags) && c.flags & !3 == 0)?;
+        }
+        for p in self.polys {
+            check(
+                valid(p.muni_idx)
+                    && (p.muni_idx != MUNI_IDX_UNDETERMINED || p.flags == 0)
+                    && p.flags <= 1
+                    && p.reserved == 0
+                    && p.ring_count > 0,
+            )?;
+            for (i, r) in span(self.rings, p.ring_offset, p.ring_count)
+                .ok_or(Bounds)?
+                .iter()
+                .enumerate()
+            {
+                check(r.is_hole == u8::from(i != 0))?
+            }
+        }
+        for r in self.rings {
+            check(
+                r.reserved == 0
+                    && r.vertex_count >= 3
+                    && span(self.vertices, r.vertex_offset, r.vertex_count).is_some(),
+            )?
+        }
+        for p in self.vertices {
+            check((-250..=31500).contains(&p.dx_e7) && (-250..=31500).contains(&p.dy_e7))?
+        }
+        let Some(index) = self.index else {
+            return check(v.rev.iter().all(|&x| x == 0));
+        };
+        check(index.len() == v.lg.len())?;
+        let mut next = 0;
+        let mut offset = 0usize;
+        for (m, idx) in index.iter().enumerate() {
+            let end = offset.checked_add(idx.point_count as usize).ok_or(Bounds)?;
+            check(
+                idx.reserved == 0
+                    && idx.point_offset as usize == offset
+                    && range(v.rev, m) == Some(offset..end),
+            )?;
+            for p in self.points.get(offset..end).ok_or(Bounds)? {
+                let t = match p.level_and_flags & 7 {
+                    3 => p.ref_id as usize,
+                    4 => owner(v.blocks, p.ref_id)?,
+                    5 => owner(v.blocks, owner(v.addresses, p.ref_id)? as u32)?,
+                    _ => return Err(InvalidIndex),
+                };
+                check(
+                    *at(v.parents, t)? as usize == m
+                        && p.reserved == [0; 3]
+                        && (1..=5).contains(&((p.level_and_flags >> 3) & 7))
+                        && p.level_and_flags < 128,
+                )?;
+                checked_point(CoordE7 {
+                    lat_e7: p.lat_e7,
+                    lon_e7: p.lon_e7,
+                })?;
+            }
+            // Reconstruct each packed level. Children can only reference the preceding level.
+            let mut start = offset;
+            let mut count = end - offset;
+            offset = end;
+            if count == 0 {
+                check(idx.root_node == u32::MAX && idx.tree_height == 0)?;
+                continue;
+            }
+            for h in 1..=MAX_RTREE_HEIGHT {
+                let level = next;
+                for i in (0..count).step_by(16) {
+                    let n = at(self.nodes, next)?;
+                    next += 1;
+                    let len = (count - i).min(16);
+                    check(
+                        n.child_start as usize == start + i
+                            && n.child_count as usize == len
+                            && n.is_leaf == u8::from(h == 1)
+                            && n.reserved == 0,
+                    )?;
+                    let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                    for j in start + i..start + i + len {
+                        let (a, b, c, d) = if h == 1 {
+                            let p = at(self.points, j)?;
+                            (p.lat_e7, p.lon_e7, p.lat_e7, p.lon_e7)
+                        } else {
+                            let child = at(self.nodes, j)?;
+                            (
+                                child.min_lat_e7,
+                                child.min_lon_e7,
+                                child.max_lat_e7,
+                                child.max_lon_e7,
+                            )
+                        };
+                        bounds = (
+                            bounds.0.min(a),
+                            bounds.1.min(b),
+                            bounds.2.max(c),
+                            bounds.3.max(d),
+                        );
+                    }
+                    check(bounds == (n.min_lat_e7, n.min_lon_e7, n.max_lat_e7, n.max_lon_e7))?;
+                }
+                start = level;
+                count = next - level;
+                if count == 1 {
+                    check(idx.tree_height as usize == h && idx.root_node as usize == level)?;
+                    break;
+                }
+                check(h < MAX_RTREE_HEIGHT)?;
+            }
+        }
+        check(next == self.nodes.len() && offset == self.points.len())
+    }
+}

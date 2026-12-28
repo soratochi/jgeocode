@@ -346,3 +346,93 @@ pub fn comparison_char(c: char, space: bool) -> Option<char> {
     };
     Some(c.to_ascii_uppercase())
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BoundaryCellHeader {
+    pub poly_offset: u32, // BoundaryPolyHeader 配列の開始位置
+    pub poly_count: u16,  // このセルに交差する自治体ポリゴン数（通常1〜4）
+    pub flags: u16,       // bit0: HAS_COASTAL_MARGIN, bit1: HAS_UNDETERMINED_AREA
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BoundaryPolyHeader {
+    pub muni_idx: u16,    // u16::MAX は所属未定地
+    pub flags: u16,       // bit0: IS_COASTAL_MARGIN_ONLY
+    pub ring_offset: u32, // BoundaryRing 配列の開始位置
+    pub ring_count: u16,  // 1=外環のみ、2以上=穴（内環）あり
+    pub reserved: u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BoundaryRing {
+    pub vertex_offset: u32, // VertexI16 配列の開始位置
+    pub vertex_count: u16,
+    pub is_hole: u8, // 0=外環(CCW), 1=穴(CW)
+    pub reserved: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct RevMuniIndex {
+    pub root_node: u32, // R-Treeルートノードのインデックス（u32::MAX ならポイント無し）
+    pub tree_height: u16, // 木の高さ（通常1〜5）
+    pub reserved: u16,
+    pub point_offset: u32, // RevPoint 配列の開始位置
+    pub point_count: u32,  // 該当自治体のポイント総数
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct FlatRTreeNode {
+    pub min_lat_e7: i32,
+    pub min_lon_e7: i32,
+    pub max_lat_e7: i32,
+    pub max_lon_e7: i32,
+    pub child_start: u32, // 内部ノードなら子Node配列インデックス、葉ノードならRevPointインデックス
+    pub child_count: u16, // 最大16
+    pub is_leaf: u8,      // 1=葉（RevPointを指す）, 0=内部ノード
+    pub reserved: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct RevPoint {
+    pub lat_e7: i32,
+    pub lon_e7: i32,
+    pub ref_id: u32, // 階層ごとのSoA行インデックス（rsdt_idx / block_idx / town_idx）
+    pub level_and_flags: u8, // 下位3bit: MatchLevel, bit3..5: CoordSource, bit6: HAS_COINCIDENT_POINTS
+    pub reserved: [u8; 3],
+}
+pub const LAT_MIN_E7: i32 = 200000000;
+pub const LAT_MAX_E7: i32 = 460000000;
+pub const LON_MIN_E7: i32 = 1220000000;
+pub const LON_MAX_E7: i32 = 1540000000;
+pub const L1_STEP_E7: i32 = 500000;
+pub const L2_STEP_E7: i32 = 31250;
+pub const L1_ROWS: usize = 520;
+pub const L1_COLS: usize = 640;
+pub const MAX_RTREE_HEIGHT: usize = 8;
+pub const TAG_MASK: u32 = 3 << 30;
+pub const TAG_SEA: u32 = 0;
+pub const TAG_INLAND: u32 = 1 << 30;
+pub const TAG_MIXED: u32 = 2 << 30;
+pub const CELL_FLAG_MARGIN: u32 = 1 << 29;
+pub const MUNI_IDX_UNDETERMINED: u16 = u16::MAX;
+pub const IS_COASTAL_MARGIN_ONLY: u16 = 1;
+pub const HAS_COINCIDENT_POINTS: u8 = 64;
+pub fn priority(p: &RevPoint) -> (u8, u32) {
+    (7 - (p.level_and_flags & 7), p.ref_id)
+}
+#[test]
+fn spatial_sizes() {
+    assert_eq!((size_of::<VertexI16>(), align_of::<VertexI16>()), (4, 2));
+    assert_eq!(
+        [
+            size_of::<BoundaryCellHeader>(),
+            size_of::<BoundaryPolyHeader>(),
+            size_of::<BoundaryRing>(),
+            size_of::<RevMuniIndex>(),
+            size_of::<FlatRTreeNode>(),
+            size_of::<RevPoint>()
+        ],
+        [8, 12, 8, 16, 24, 16]
+    );
+}

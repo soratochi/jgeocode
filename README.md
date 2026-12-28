@@ -1,6 +1,6 @@
 # jgeocode
 
-純 Rust のオフライン日本住所ジオコーダ。Phase 2a では ABR・ISJ から Standard-Raw 辞書を構築し、正引きを行う。Rust 1.85 以上、little endian。MIT OR Apache-2.0。
+純 Rust のオフライン日本住所ジオコーダ。Phase 2b では ABR・ISJ に自治体境界を組み合わせ、正引きと逆引きを行う。Rust 1.85 以上、little endian。MIT OR Apache-2.0。
 
 ```sh
 cargo run -p jgeocode-cli -- build eval/fixtures/mini_dict mini.jagc
@@ -10,7 +10,7 @@ cargo run -p jgeocode-cli -- forward mini.jagc "東京都新宿区西新宿2-8-1
 cargo test --workspace
 ```
 
-サンプルの座標と町字ID、住所の組み合わせはテスト用の合成値。実際の位置判定には使用しない。全国原典での性能・メモリ使用量は未検証。逆引き空間探索は未実装。
+サンプルの座標と町字ID、住所の組み合わせはテスト用の合成値。実際の位置判定には使用しない。全国原典での性能・メモリ使用量は未検証。逆引きの検証には専用の合成境界を使用している。
 
 ## 辞書の作成
 
@@ -45,6 +45,30 @@ target/release/jgeocode bench --verify sample.jagc addresses.txt
 
 `bench` は UTF-8 の1行1住所を入力順と文字列ソート順で比較する。ファイル省略時は合成4住所を使う。各順序で1,000件ウォームアップし、全行を繰り返して最低10,000件を計測する。スループットと、時計読取を含む単発の P50・P95・P99（ns）は別々に計測する。辞書や入力の読込、ソート時間は含めない。既定は整形 JSON、`--json` は1行 JSON。
 
+分割 CSV の同一原典 ID に矛盾があればビルドを中止する。別 ID が一つの検索キーに対応する場合は有効座標を優先し、同条件では原典 ID の辞書順で先頭を採用する。集約された行のうち、代表点と同一座標・異なる座標・どちらかの座標欠損をそれぞれ `stats.merged_same_coord`、`merged_different_coord`、`merged_missing_coord` に記録する。住居番号の本番または枝番が格納幅を超える場合は該当行を除外し、`rsdt_primary_overflow` または `rsdt_sub_overflow` に記録する。
+
+## 逆引き
+
+[逆引き用の合成例](eval/fixtures/reverse_dict/) は実際の行政界や海岸線を表すものではない。以下はリポジトリ直下で実行する。出力先の `tmp` は事前に作成する。
+
+```sh
+cargo build --release -p jgeocode-cli
+target/release/jgeocode build eval/fixtures/reverse_dict tmp/standard.jagc
+target/release/jgeocode build --profile lite eval/fixtures/reverse_dict tmp/lite.jagc
+target/release/jgeocode verify tmp/standard.jagc
+target/release/jgeocode reverse --verify --json tmp/standard.jagc 35.6895 139.6917
+target/release/jgeocode reverse tmp/standard.jagc 35.61 139.77 --no-coastal-margin
+target/release/jgeocode reverse tmp/standard.jagc 33.94 135.94 --max-distance-m 100 --strict-radius
+target/release/jgeocode bench --mode reverse --json tmp/standard.jagc
+```
+
+- 入力ディレクトリの `boundary.geojson` を自動検出する。UTF-8 の FeatureCollection で、経度・緯度の順に Polygon または MultiPolygon を記述する。外環を先頭に、穴をその後に置く。属性 `lg_code` はチェック桁付き6桁、`N03_007` は先頭ゼロを含む5桁の文字列に対応する。所属未定地は値に null を指定する。末尾3桁が 000 の5桁コードと住所辞書にない自治体の陸地も未定地として扱う。未収録コードは `spatial.unknown_lg_codes` に記録する。町字がない現行自治体は自治体のみ登録する。
+- 分割 CSV では名寄せ後の ISJ 補完候補だけを原陸地と海側マージンの両方で検査し、辺上と頂点上も受け付ける。ABR 正本には座標の基本検査を適用する。境界ファイルは CSV のハッシュ検査対象外。出典や加工内容は `source.json` に含める。
+- `coastal_margin_m` をマニフェスト直下に指定できる（既定25、0で無効）。陸地マスクを引いた外側だけを別レイヤに格納する。水域の区別には境界形状を使い、湖沼等の穴も水域とする。原陸地の重複は未定地、自治体コード昇順の順で判定し、重複した組数を `spatial.overlapping_municipality_pairs` に記録する。生成時のバッファは局所平面近似で、密な外環では膨張処理を二段階に分け、中間形状だけを簡略化する。海峡の等距離線は重複域の周囲を半径の2倍まで切り出し、距離差を三角形上で適応分割した近似。検索は E7 整数グリッドと半開区間の内外判定を使う。
+- 既定の探索半径は500 m。範囲内に点がなければ自治体のみを返し、`--strict-radius` では OutOfRadius を返す。距離は GRS80 の局所曲率による近似値。競合は MatchLevel の大きい順（号、街区、町字）、同じ階層なら行 ID の小さい順に解決する。海上マージンを使いたくないときは `--no-coastal-margin` を指定する。
+- Lite は逆引き点と R-Tree を省略し、町字代表点を自治体内で走査する。正引き用の列は保持する。逆引きのエラーを区別するには `try_reverse` を使う。互換 API の `reverse` は辞書読取エラーを Unsupported にする。
+- 逆引きベンチの任意入力は UTF-8、ヘッダなしの1行1組 `緯度,経度`。省略時は合成3地点を使用する。座標のパースとソートは計測外。判定例は [reverse_golden.jsonl](eval/datasets/reverse_golden.jsonl) に収録している。
+
 ## 利用上の注意
 
 ### Phase 1.1 の CLI
@@ -66,7 +90,7 @@ jgeocode reverse mini.jagc 35.69 139.69
 
 `Dict::from_bytes` と `Dict::open` はヘッダとディレクトリを検査し、列ビューまたはその読取エラーを起動時に保持する。外部で生成した辞書の検証には `Dict::open_verified` または CLI の `verify` を使う。8 バイトに整列していない入力は読み込み時に整列済み領域へコピーされる。`mmap` 使用中はファイルを変更・切り詰めないこと。
 
-正引きでは `GeocodeStatus` と `match_level` を確認する。町字や番地が一致しないときも、自治体など一致した範囲を返す。都道府県のみ一致した場合は `lg_code = 0`、`muni_idx = u16::MAX`。競合時には候補ごとの到達階層と件数を返し、詳細は最大 16 件に制限する。逆引きは feature 無効時に `FeatureDisabled`、有効時も本辞書では `Unsupported` を返す。
+正引きでは `GeocodeStatus` と `match_level` を確認する。町字や番地が一致しないときも、自治体など一致した範囲を返す。都道府県のみ一致した場合は `lg_code = 0`、`muni_idx = u16::MAX`。競合時には候補ごとの到達階層と件数を返し、詳細は最大 16 件に制限する。逆引きは feature 無効時に `FeatureDisabled`、有効時も境界を含まない辞書では `Unsupported` を返す。
 
 ## 回帰試験
 

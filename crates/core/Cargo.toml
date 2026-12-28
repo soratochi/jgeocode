@@ -18,6 +18,7 @@ default = ["mmap", "reverse"]
 mmap = ["dep:memmap2"]
 reverse = []
 [dev-dependencies]
+sha2.workspace = true
 proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
 jgeocode-builder = {path = "../builder",  default-features = false}
 serde_json.workspace = true

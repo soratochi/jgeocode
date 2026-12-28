@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+geo = {version="=0.31.0",default-features=false}
 jgeocode-format = {path = "../format"}
 bytemuck.workspace = true
 csv.workspace = true

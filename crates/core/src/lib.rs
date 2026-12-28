@@ -1,5 +1,8 @@
 mod forward;
 mod normalize;
+#[cfg(feature = "reverse")]
+mod reverse;
+mod spatial;
 mod types;
 use HeaderError::*;
 use SectionKind::*;
@@ -71,6 +74,24 @@ impl<'a> Dict<'a> {
                 return Err(InvalidIndex);
             }
             view.verify()?;
+            let present = |k: SectionKind| {
+                dict.cached
+                    .borrow_owner()
+                    .sections
+                    .get(k as usize)
+                    .is_some_and(Option::is_some)
+            };
+            let has = header.profile_flags & 4 != 0;
+            if [GridL1, GridL2, BoundaryGeom]
+                .into_iter()
+                .any(|k| present(k) != has)
+                || !has && present(RevPoints)
+            {
+                return Err(InvalidIndex);
+            }
+            if has {
+                view.spatial.as_ref().ok_or(Bounds)?.verify(view)?;
+            }
             dict.metadata()?;
         }
         Ok(dict)
@@ -93,7 +114,21 @@ impl<'a> Dict<'a> {
             (TownSoA, &[2, 4, 8, 4, 4, 1, 4]),
             (BlockSoA, &[8, 2, 2, 1, 4]),
             (RsdtSoA, &[4, 2, 2, 1]),
+            (GridL1, &[4]),
+            (GridL2, &[4]),
+            (BoundaryGeom, &[8, 12, 8, 4]),
+            (RevPoints, &[16, 24, 16]),
         ] {
+            if k as u16 >= GridL1 as u16
+                && self
+                    .cached
+                    .borrow_owner()
+                    .sections
+                    .get(k as usize)
+                    .is_none_or(Option::is_none)
+            {
+                continue;
+            }
             let bytes = self.section(k)?;
             let h: &SubHeader =
                 bytemuck::try_from_bytes(bytes.get(..64).ok_or(Bounds)?).map_err(|_| Alignment)?;
@@ -156,6 +191,7 @@ impl Indexed<'_> {
         let block = get(BlockSoA)?;
         let rsdt = get(RsdtSoA)?;
         Ok(View {
+            spatial: spatial::Spatial::read(self)?,
             pool: get(StringPool)?,
             mt: Trie::read(get(TrieMuni)?)?,
             tt: Trie::read(get(TrieTown)?)?,
@@ -188,30 +224,23 @@ impl Indexed<'_> {
     }
 }
 impl Dict<'_> {
+    pub fn reverse(&self, lat: f64, lon: f64, o: ReverseOptions) -> ReverseResult {
+        self.try_reverse(lat, lon, o).unwrap_or(ReverseResult {
+            status: ReverseStatus::Unsupported,
+            warnings: ReverseWarningFlags::NONE,
+        })
+    }
     #[cfg(not(feature = "reverse"))]
-    pub fn reverse(&self, _lat: f64, _lon: f64, _options: ReverseOptions) -> ReverseResult {
-        ReverseResult {
+    pub fn try_reverse(
+        &self,
+        _: f64,
+        _: f64,
+        _: ReverseOptions,
+    ) -> Result<ReverseResult, HeaderError> {
+        Ok(ReverseResult {
             status: ReverseStatus::FeatureDisabled,
             warnings: ReverseWarningFlags::NONE,
-        }
-    }
-    #[cfg(feature = "reverse")]
-    pub fn reverse(&self, lat: f64, lon: f64, _options: ReverseOptions) -> ReverseResult {
-        let has = ProfileFlags::from_bits_retain(self.header.profile_flags)
-            .contains(ProfileFlags::HAS_REV)
-            && [GridL1, GridL2, BoundaryGeom, RevPoints]
-                .iter()
-                .all(|&k| self.section(k).is_ok());
-        // Spatial indexes are reserved for Phase 2.
-        let status = if has && (!lat.is_finite() || !lon.is_finite()) {
-            ReverseStatus::InvalidInput
-        } else {
-            ReverseStatus::Unsupported
-        };
-        ReverseResult {
-            status,
-            warnings: ReverseWarningFlags::NONE,
-        }
+        })
     }
 }
 impl Storage<'_> {
@@ -225,6 +254,7 @@ impl Storage<'_> {
     }
 }
 struct View<'a> {
+    spatial: Option<spatial::Spatial<'a>>,
     pool: &'a [u8],
     mt: Trie<'a, u16>,
     tt: Trie<'a, TownPosting>,
