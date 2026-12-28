@@ -1,3 +1,5 @@
+mod multi;
+pub use multi::SpatialValidator;
 mod trie;
 use bytemuck::{Pod, Zeroable};
 use jgeocode_format::*;
@@ -7,8 +9,17 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 use trie::*;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, Default)]
 struct Row {
+    // Multi-file input stores the address text once per block.
+    #[serde(skip)]
+    houses: Vec<House>,
+    #[serde(skip)]
+    no_block: bool,
+    #[serde(skip)]
+    town_isj: bool,
+    #[serde(skip)]
+    block_isj: bool,
     #[serde(skip)]
     line: u64,
     lg_code: u32,
@@ -33,6 +44,7 @@ struct Row {
     rsdt_lat: Option<i32>,
     rsdt_lon: Option<i32>,
 }
+type House = (u32, u16, Option<(i32, i32)>);
 fn align(v: &mut Vec<u8>) {
     v.resize(v.len().next_multiple_of(64), 0)
 }
@@ -235,21 +247,12 @@ fn consistent(a: &Row, b: &Row) -> Result<()> {
 pub struct Build {
     pub bytes: Vec<u8>,
     pub audit: Value,
+    pub quarantine: Vec<Value>,
 }
 pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
-    let dir = dir.as_ref();
-    let raw_source = fs::read(dir.join("source.json"))?;
-    let mut source: Value = serde_json::from_slice(
-        raw_source
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&raw_source),
-    )?;
-    for field in ["name", "url", "license", "processing"] {
-        if source[field].as_str().is_none_or(str::is_empty) {
-            return Err("missing attribution".into());
-        }
-    }
-    let snapshot = source["snapshot"].as_u64().ok_or("snapshot")?.try_into()?;
+    build_with_validator(dir, None)
+}
+fn legacy(dir: &Path, source: &mut Value) -> Result<Vec<Row>> {
     let raw = fs::read(dir.join("abr.csv"))?;
     let hash = format!("{:x}", Sha256::digest(&raw));
     if source["sha256"].as_str().is_some_and(|h| h != hash) {
@@ -294,6 +297,33 @@ pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
             consistent(&pair[0], &pair[1])?
         }
     }
+
+    Ok(rows)
+}
+pub fn build_with_validator(
+    dir: impl AsRef<Path>,
+    validator: Option<&dyn SpatialValidator>,
+) -> Result<Build> {
+    let dir = dir.as_ref();
+    let raw_source = fs::read(dir.join("source.json"))?;
+    let mut source: Value = serde_json::from_slice(
+        raw_source
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&raw_source),
+    )?;
+    for field in ["name", "url", "license", "processing"] {
+        if source[field].as_str().is_none_or(str::is_empty) {
+            return Err("missing attribution".into());
+        }
+    }
+    let snapshot = source["snapshot"].as_u64().ok_or("snapshot")?.try_into()?;
+    let mut input = source
+        .get("files")
+        .map(|_| multi::Input::new(dir, &source, snapshot, validator))
+        .transpose()?;
+    let codes = input.as_ref().map_or_else(|| vec![0], multi::Input::codes);
+    let mut metrics = multi::Stats::default();
+    let mut records = 0;
     let mut prefs = std::collections::BTreeSet::new();
     let mut pool = Pool::default();
     let mut mk = Keys::new();
@@ -314,150 +344,251 @@ pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
     let mut chomes = vec![];
     let mut collisions = 0;
     let mut aliases = 0;
-    for group in rows.chunk_by(|a, b| a.lg_code == b.lg_code) {
-        let r = &group[0];
-        let m = u16::try_from(lg.len())?;
-        if prefs.insert(key_of(&r.pref)) {
-            mk.add(r.pref.clone(), PREF_ONLY, m)
-        }
-        muni_keys(&mut mk, r, m);
-        lg.push(r.lg_code);
-        pref.push((r.lg_code / 10000) as u8);
-        let mf = match r.city.as_str() {
-            "京都市" => HAS_KYOTO_TOORINA,
-            _ if r.pref == "北海道" => HAS_HOKKAIDO_JO,
-            _ => 0,
+    for code in codes {
+        let rows = if let Some(input) = &mut input {
+            input.batch(code)?
+        } else {
+            legacy(dir, &mut source)?
         };
-        names.push(pool.span(&format!("{}{}{}{}", r.pref, r.county, r.city, r.ward), mf)?);
-        let mut tk = Keys::new();
-        let mut missing = u32::MAX;
-        let mut stems = BTreeMap::<(String, u16), Vec<ChomeEntry>>::new();
-        for town in group.chunk_by(|a, b| a.machiaza_id == b.machiaza_id) {
-            let r = &town[0];
-            let t = u32::try_from(ids.len())?;
-            let base = coord(r.lat_e7, r.lon_e7)?;
-            parents.push(m);
-            ids.push(r.machiaza_id);
-            tn.push(pool.span(&r.town, 0)?);
-            lat.push(r.lat_e7.unwrap_or_default());
-            lon.push(r.lon_e7.unwrap_or_default());
-            flags.push(u8::from(r.jukyo) | if base.is_some() { 6 } else { 0 });
-            let post = |entry_flags| TownPosting {
-                target_id: t,
-                entry_flags,
-                chome_count: 0,
+        records += rows.iter().map(|r| r.houses.len().max(1)).sum::<usize>();
+        for group in rows.chunk_by(|a, b| a.lg_code == b.lg_code) {
+            let r = &group[0];
+            let m = u16::try_from(lg.len())?;
+            if prefs.insert(key_of(&r.pref)) {
+                mk.add(r.pref.clone(), PREF_ONLY, m)
+            }
+            muni_keys(&mut mk, r, m);
+            lg.push(r.lg_code);
+            pref.push((r.lg_code / 10000) as u8);
+            let mf = match r.city.as_str() {
+                "京都市" => HAS_KYOTO_TOORINA,
+                _ if r.pref == "北海道" => HAS_HOKKAIDO_JO,
+                _ => 0,
             };
-            if r.town.is_empty() {
-                missing = t
-            } else {
-                tk.add(r.town.clone(), 0, post(0));
-                if let Some(short) = r
-                    .town
-                    .strip_prefix("大字")
-                    .or_else(|| r.town.strip_prefix('字'))
-                {
-                    tk.add(short.into(), 0, post(IS_ALIAS | OAZA_OMITTED))
+            names.push(pool.span(&format!("{}{}{}{}", r.pref, r.county, r.city, r.ward), mf)?);
+            let mut tk = Keys::new();
+            let mut missing = u32::MAX;
+            let mut stems = BTreeMap::<(String, u16), Vec<ChomeEntry>>::new();
+            let mut expansions = BTreeMap::<u32, usize>::new();
+            let mut kyoto = BTreeMap::new();
+            for town in group.chunk_by(|a, b| a.machiaza_id == b.machiaza_id) {
+                let r = &town[0];
+                let t = u32::try_from(ids.len())?;
+                if mf == HAS_KYOTO_TOORINA {
+                    *kyoto.entry(&r.town).or_insert(0) += 1;
                 }
-                let alt = r.aliases.split('|').filter(|x| !x.is_empty());
-                if let Some(n) = r.chome {
-                    let mut variants = BTreeMap::new();
-                    for (stem, f) in
-                        std::iter::once((r.stem.as_str(), 0)).chain(alt.map(|x| (x, IS_ALIAS)))
+                let base = coord(r.lat_e7, r.lon_e7)?;
+                parents.push(m);
+                ids.push(r.machiaza_id);
+                tn.push(pool.span(&r.town, 0)?);
+                lat.push(r.lat_e7.unwrap_or_default());
+                lon.push(r.lon_e7.unwrap_or_default());
+                flags.push(
+                    u8::from(r.jukyo)
+                        | if r.town_isj {
+                            8
+                        } else if base.is_some() {
+                            6
+                        } else {
+                            0
+                        },
+                );
+                let post = |entry_flags| TownPosting {
+                    target_id: t,
+                    entry_flags,
+                    chome_count: 0,
+                };
+                if r.town.is_empty() {
+                    missing = t
+                } else {
+                    tk.add(r.town.clone(), 0, post(0));
+                    if let Some(short) = r
+                        .town
+                        .strip_prefix("大字")
+                        .or_else(|| r.town.strip_prefix('字'))
                     {
-                        variants.entry(key_of(stem)).or_insert(f);
-                        if mf & HAS_HOKKAIDO_JO != 0 {
-                            if let Some(forms) = jo(stem) {
-                                for form in forms {
-                                    variants.entry(form).or_insert(f);
+                        tk.add(short.into(), 0, post(IS_ALIAS | OAZA_OMITTED))
+                    }
+                    let alt = r.aliases.split('|').filter(|x| !x.is_empty());
+                    if let Some(n) = r.chome {
+                        let mut variants = BTreeMap::new();
+                        for (stem, f) in
+                            std::iter::once((r.stem.as_str(), 0)).chain(alt.map(|x| (x, IS_ALIAS)))
+                        {
+                            variants.entry(key_of(stem)).or_insert(f);
+                            if mf & HAS_HOKKAIDO_JO != 0 {
+                                if let Some(forms) = jo(stem) {
+                                    for form in forms {
+                                        variants.entry(form).or_insert(f);
+                                    }
                                 }
                             }
                         }
-                    }
-                    for (key, f) in variants {
-                        for (num, flag) in [(n.to_string(), CHOME_ARABIC), (kanji(n), 0)] {
-                            if n == 0 || n > 9999 && flag == 0 {
-                                continue;
+                        for (key, f) in variants {
+                            for (num, flag) in [(n.to_string(), CHOME_ARABIC), (kanji(n), 0)] {
+                                if n == 0 || n > 9999 && flag == 0 {
+                                    continue;
+                                }
+                                let full = format!("{key}{num}丁目");
+                                if full != key_of(&r.town) {
+                                    tk.add(full, 0, post(f | flag))
+                                }
                             }
-                            let full = format!("{key}{num}丁目");
-                            if full != key_of(&r.town) {
-                                tk.add(full, 0, post(f | flag))
-                            }
+                            stems.entry((key, f)).or_default().push(ChomeEntry {
+                                chome_num: n,
+                                reserved: 0,
+                                town_idx: t,
+                            });
                         }
-                        stems.entry((key, f)).or_default().push(ChomeEntry {
-                            chome_num: n,
-                            reserved: 0,
-                            town_idx: t,
-                        });
+                    } else {
+                        for key in alt {
+                            tk.add(key.into(), 0, post(IS_ALIAS))
+                        }
                     }
-                } else {
-                    for key in alt {
-                        tk.add(key.into(), 0, post(IS_ALIAS))
+                }
+                for block in town.chunk_by(|a, b| (a.block, a.branch) == (b.block, b.branch)) {
+                    let b = &block[0];
+                    if b.no_block {
+                        continue;
+                    }
+                    if input.is_none() {
+                        metrics.number(b.block.into(), b.branch.into())
+                    }
+                    let point = coord(b.block_lat, b.block_lon)?;
+                    bk.push((u64::from(b.block) << 16) | u64::from(b.branch));
+                    bd.push(base, point, 10, &mut overflow)?;
+                    if b.block_isj {
+                        let f = bd.flags.last_mut().unwrap();
+                        *f = 8 | (*f & FLAG_COORD_OVERFLOW);
+                    }
+                    for s in block {
+                        let single = s
+                            .rsdt
+                            .map(|n| (n, s.rsdt_sub.unwrap_or(0), s.rsdt_lat.zip(s.rsdt_lon)));
+                        if s.rsdt.is_some() && s.rsdt_lat.is_some() != s.rsdt_lon.is_some() {
+                            return Err("invalid coordinate pair".into());
+                        }
+                        for (n, sub, p) in single.into_iter().chain(s.houses.iter().copied()) {
+                            let sub = u32::from(sub);
+                            if n >= 1 << 20 || sub >= 4096 {
+                                return Err("rsdt out of range".into());
+                            }
+                            let key = (n << 12) | sub;
+                            if rk.len() > *addresses.last().unwrap() as usize
+                                && rk.last() == Some(&key)
+                            {
+                                return Err("duplicate rsdt".into());
+                            }
+                            rk.push(key);
+                            let q = p
+                                .map(|(a, b)| coord(Some(a), Some(b)))
+                                .transpose()?
+                                .flatten();
+                            rd.push(point, q, 1, &mut overflow)?;
+                        }
+                    }
+                    addresses.push(rk.len().try_into()?);
+                }
+                blocks.push(bk.len().try_into()?);
+            }
+            for ((key, f), mut entries) in stems {
+                entries.sort_by_key(|e| e.chome_num);
+                if tk
+                    .0
+                    .get(&key)
+                    .is_some_and(|(_, v)| v.iter().any(|p| p.entry_flags & CHOME_STEM == 0))
+                {
+                    collisions += 1
+                }
+                tk.add(
+                    key,
+                    0,
+                    TownPosting {
+                        target_id: chomes.len().try_into()?,
+                        entry_flags: CHOME_STEM | f,
+                        chome_count: entries.len().try_into()?,
+                    },
+                );
+                chomes.extend(entries);
+            }
+            for (_, v) in tk.0.values_mut() {
+                v.sort_by_key(|p| (p.entry_flags & CHOME_STEM, p.target_id, p.entry_flags));
+                v.dedup_by_key(|p| (p.entry_flags & CHOME_STEM, p.target_id));
+                for p in v.iter() {
+                    if p.entry_flags & CHOME_STEM == 0 {
+                        *expansions.entry(p.target_id).or_default() += 1
+                    } else {
+                        let start = p.target_id as usize;
+                        for e in &chomes[start..start + p.chome_count as usize] {
+                            *expansions.entry(e.town_idx).or_default() += 1
+                        }
+                    }
+                }
+                if v.len() > 1 {
+                    if v.iter().any(|p| p.entry_flags & IS_ALIAS != 0) {
+                        aliases += 1
+                    }
+                    for p in v {
+                        p.entry_flags |= AMBIGUOUS
                     }
                 }
             }
-            for block in town.chunk_by(|a, b| (a.block, a.branch) == (b.block, b.branch)) {
-                let b = &block[0];
-                let point = coord(b.block_lat, b.block_lon)?;
-                bk.push((u64::from(b.block) << 16) | u64::from(b.branch));
-                bd.push(base, point, 10, &mut overflow)?;
-                for s in block {
-                    if let Some(n) = s.rsdt {
-                        let sub = u32::from(s.rsdt_sub.unwrap_or(0));
-                        if n >= 1 << 20 || sub >= 4096 {
-                            return Err("rsdt out of range".into());
-                        }
-                        let key = (n << 12) | sub;
-                        if rk.len() > *addresses.last().unwrap() as usize && rk.last() == Some(&key)
-                        {
-                            return Err("duplicate rsdt".into());
-                        }
-                        rk.push(key);
-                        rd.push(point, coord(s.rsdt_lat, s.rsdt_lon)?, 1, &mut overflow)?;
-                    }
-                }
-                addresses.push(rk.len().try_into()?);
-            }
-            blocks.push(bk.len().try_into()?);
-        }
-        for ((key, f), mut entries) in stems {
-            entries.sort_by_key(|e| e.chome_num);
-            if tk
-                .0
-                .get(&key)
-                .is_some_and(|(_, v)| v.iter().any(|p| p.entry_flags & CHOME_STEM == 0))
+            let stats = input.as_mut().map_or(&mut metrics, |x| &mut x.stats);
+            stats.kyoto(kyoto.values().filter(|&&n| n > 1).sum());
+            for (idx, town) in group
+                .chunk_by(|a, b| a.machiaza_id == b.machiaza_id)
+                .enumerate()
             {
-                collisions += 1
+                stats.town(
+                    &town[0],
+                    expansions
+                        .get(&(*towns.last().unwrap() + idx as u32))
+                        .copied()
+                        .unwrap_or_default(),
+                )
             }
-            tk.add(
-                key,
-                0,
-                TownPosting {
-                    target_id: chomes.len().try_into()?,
-                    entry_flags: CHOME_STEM | f,
-                    chome_count: entries.len().try_into()?,
-                },
-            );
-            chomes.extend(entries);
+            roots.push(tt.insert(tk)?);
+            empty.push(missing);
+            towns.push(ids.len().try_into()?);
         }
-        for (_, v) in tk.0.values_mut() {
-            v.sort_by_key(|p| (p.entry_flags & CHOME_STEM, p.target_id, p.entry_flags));
-            v.dedup_by_key(|p| (p.entry_flags & CHOME_STEM, p.target_id));
-            if v.len() > 1 {
-                if v.iter().any(|p| p.entry_flags & IS_ALIAS != 0) {
-                    aliases += 1
-                }
-                for p in v {
-                    p.entry_flags |= AMBIGUOUS
-                }
-            }
-        }
-        roots.push(tt.insert(tk)?);
-        empty.push(missing);
-        towns.push(ids.len().try_into()?);
     }
+    if lg.is_empty() {
+        return Err("no active towns".into());
+    }
+    let polygon = validator.is_some() && input.is_some();
+    let (metrics, quarantine) = input.map_or((metrics, vec![]), |x| (x.stats, x.quarantine));
     let multi = mk.0.values().filter(|(_, v)| v.len() > 1).count();
     mt.insert(mk)?;
-    let stats = json!({"municipalities":lg.len(),"towns":ids.len(),"blocks":bk.len(),"rsdt":rk.len(),"records":rows.len(),"missing_coords":flags.iter().chain(&bd.flags).chain(&rd.flags).filter(|&&x|x&14==0).count(),"isj_supplements":0,"quarantined":0,"multi_muni_keys":multi,"chome_collisions":collisions,"alias_collisions":aliases});
+    let supplements = flags
+        .iter()
+        .chain(&bd.flags)
+        .filter(|&&x| x & 14 == 8)
+        .count();
+    let missing = flags
+        .iter()
+        .chain(&bd.flags)
+        .chain(&rd.flags)
+        .filter(|&&x| x & 14 == 0)
+        .count();
+    let mut stats = json!({
+    "municipalities":lg.len(),
+    "towns":ids.len(),
+    "blocks":bk.len(),
+    "rsdt":rk.len(),
+    "records":records,
+    "missing_coords":missing,
+    "abr_missing":missing+supplements,
+    "isj_supplements":supplements,
+    "quarantined":quarantine.len(),
+    "polygon_checked":polygon,
+    "multi_muni_keys":multi,
+    "chome_collisions":collisions,
+    "alias_collisions":aliases
+    });
+    stats
+        .as_object_mut()
+        .unwrap()
+        .extend(serde_json::to_value(metrics)?.as_object().unwrap().clone());
     let meta = json!({"profile":"Standard-Raw","source":source,"stats":stats});
     use SectionKind::*;
     let sections = [
@@ -532,7 +663,11 @@ pub fn build(dir: impl AsRef<Path>) -> Result<Build> {
     }
     seal(&mut bytes, h)?;
     audit["total_bytes"] = json!(bytes.len());
-    Ok(Build { bytes, audit })
+    Ok(Build {
+        bytes,
+        audit,
+        quarantine,
+    })
 }
 
 #[test]

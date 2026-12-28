@@ -165,7 +165,7 @@ pub fn validate_lg_code(code: u32) -> bool {
     (11 - sum % 11) % 10 == code % 10
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum HeaderError {
     InvalidMagic,
     CrcMismatch,

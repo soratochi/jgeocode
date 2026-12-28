@@ -207,6 +207,7 @@ fn bounds_and_csr() {
     let h = *d.header();
     let offsets = column::<u32>(d.section(BlockSoA).unwrap(), 4).unwrap();
     let off = offsets.as_ptr() as usize - data.as_ptr() as usize;
+    drop(d);
     data[off + 4..off + 8].copy_from_slice(&u32::MAX.to_le_bytes());
     seal(&mut data, h).unwrap();
     assert!(matches!(

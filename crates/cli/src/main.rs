@@ -1,9 +1,11 @@
+mod bench;
 use jgeocode_core::*;
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "jgeocode — オフライン日本住所検索
   build <source-dir> <file.jagc>
+  bench [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
   forward [--verify] [--json] <file.jagc> <address>
   attribution [--verify] <file.jagc>
   verify <file.jagc>
@@ -44,7 +46,14 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or(HELP)?;
     let mut rest: Vec<_> = args.collect();
-    let commands = ["build", "forward", "attribution", "verify", "reverse"];
+    let commands = [
+        "bench",
+        "build",
+        "forward",
+        "attribution",
+        "verify",
+        "reverse",
+    ];
     if commands.contains(&cmd.as_str()) && rest.len() == 1 || !commands.contains(&cmd.as_str()) {
         let flag = if commands.contains(&cmd.as_str()) {
             &rest[0]
@@ -65,26 +74,39 @@ fn run() -> Result<()> {
     }
     let mut verify = cmd == "verify";
     let mut as_json = false;
-    if matches!(cmd.as_str(), "forward" | "attribution") {
+    if matches!(cmd.as_str(), "bench" | "forward" | "attribution") {
         while let Some(flag) = rest.first() {
             match flag.as_str() {
                 "--verify" => verify = true,
-                "--json" if cmd == "forward" => as_json = true,
+                "--json" if cmd == "forward" || cmd == "bench" => as_json = true,
                 _ => break,
             }
             rest.remove(0);
         }
     }
+    if cmd == "bench" {
+        while let Some(flag) = rest.last() {
+            match flag.as_str() {
+                "--json" => as_json = true,
+                "--verify" => verify = true,
+                _ => break,
+            }
+            rest.pop();
+        }
+    }
     let expected = match cmd.as_str() {
-        "build" | "forward" => 2,
+        "bench" if rest.len() == 1 => 1,
+        "bench" | "build" | "forward" => 2,
         "reverse" => 3,
         "verify" | "attribution" => 1,
         _ => return Err(HELP.into()),
     };
     while rest.len() > expected {
         match rest.last().map(String::as_str) {
-            Some("--verify") if matches!(cmd.as_str(), "forward" | "attribution") => verify = true,
-            Some("--json") if cmd == "forward" => as_json = true,
+            Some("--verify") if matches!(cmd.as_str(), "bench" | "forward" | "attribution") => {
+                verify = true
+            }
+            Some("--json") if cmd == "forward" || cmd == "bench" => as_json = true,
             _ => return Err(HELP.into()),
         }
         rest.pop();
@@ -98,15 +120,23 @@ fn run() -> Result<()> {
         if out.extension().and_then(|x| x.to_str()) != Some("jagc") {
             return Err("出力には .jagc ファイルを指定してください".into());
         }
-        for f in ["source.json", "abr.csv"] {
-            if !path.join(f).is_file() {
-                return Err(format!("入力ディレクトリに {f} がありません").into());
-            }
+        if !path.join("source.json").is_file() {
+            return Err("入力ディレクトリに source.json がありません".into());
         }
         let mut result = jgeocode_builder::build(path)?;
         Dict::open_verified(&result.bytes)?;
         result.audit["smoke"] =
             json!({"verified":true,"forward":null,"ambiguous":null,"reverse":null,"sea":null});
+        if result.audit["source"].get("files").is_some() {
+            use std::io::Write;
+            let mut log = std::io::BufWriter::new(fs::File::create(
+                out.with_file_name("quarantine_coords.jsonl"),
+            )?);
+            for item in result.quarantine {
+                writeln!(log, "{item}")?
+            }
+            log.flush()?;
+        }
         fs::write(out, &result.bytes)?;
         fs::write(
             out.with_file_name("build_audit.json"),
@@ -126,6 +156,7 @@ fn run() -> Result<()> {
         Dict::open(&bytes)
     }?;
     match cmd.as_str() {
+        "bench" => bench::run(&d, rest.get(1), as_json)?,
         "verify" | "attribution" => {
             let meta: Value = serde_json::from_str(d.metadata()?)?;
             if cmd == "verify" {

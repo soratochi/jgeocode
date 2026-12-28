@@ -15,8 +15,21 @@ enum Storage<'a> {
     #[cfg(feature = "mmap")]
     Mapped(memmap2::Mmap),
 }
-pub struct Dict<'a> {
+struct Indexed<'a> {
     storage: Storage<'a>,
+    sections: [Option<SectionEntry>; ChunkIndex as usize + 1],
+}
+type Parsed<'a> = Result<View<'a>, HeaderError>;
+// Keep backing storage stable and drop the borrowed view first.
+self_cell::self_cell!(
+    struct Cached<'a> {
+        owner: Indexed<'a>,
+        #[covariant]
+        dependent: Parsed,
+    }
+);
+pub struct Dict<'a> {
+    cached: Cached<'a>,
     header: FileHeader,
 }
 impl<'a> Dict<'a> {
@@ -37,8 +50,18 @@ impl<'a> Dict<'a> {
             bytemuck::cast_slice_mut(&mut v)[..data.len()].copy_from_slice(data);
             Storage::Aligned(v, data.len())
         };
-        let (header, _) = inspect(storage.bytes(), verified)?;
-        let dict = Self { storage, header };
+        Self::prepare(storage, verified)
+    }
+    fn prepare(storage: Storage<'a>, verified: bool) -> Result<Self, HeaderError> {
+        let (header, dir) = inspect(storage.bytes(), verified)?;
+        let mut sections = [None; ChunkIndex as usize + 1];
+        for entry in dir {
+            if let Some(slot) = sections.get_mut(entry.section_id as usize) {
+                *slot = Some(*entry)
+            }
+        }
+        let cached = Cached::new(Indexed { storage, sections }, |owner| owner.view());
+        let dict = Self { cached, header };
         if verified {
             dict.verify_columns()?;
             let view = dict.view()?;
@@ -59,12 +82,8 @@ impl<'a> Dict<'a> {
         let file = std::fs::File::open(path)?;
         // SAFETY: caller guarantees an immutable backing file throughout the mapping.
         let map = unsafe { memmap2::Mmap::map(&file)? };
-        let (header, _) = inspect(&map, false)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok(Dict {
-            header,
-            storage: Storage::Mapped(map),
-        })
+        Dict::prepare(Storage::Mapped(map), false)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
     fn verify_columns(&self) -> Result<(), HeaderError> {
         for (k, widths) in [
@@ -99,22 +118,24 @@ impl<'a> Dict<'a> {
         &self.header
     }
     pub fn section(&self, k: SectionKind) -> Result<&[u8], HeaderError> {
+        self.cached.borrow_owner().section(k)
+    }
+    fn view(&self) -> Result<&View<'_>, HeaderError> {
+        self.cached.borrow_dependent().as_ref().map_err(|e| *e)
+    }
+}
+impl Indexed<'_> {
+    fn section(&self, k: SectionKind) -> Result<&[u8], HeaderError> {
         let data = self.storage.bytes();
-        let dir: &[SectionEntry] = bytemuck::try_cast_slice(
-            data.get(64..64 + self.header.section_count as usize * 32)
-                .ok_or(Bounds)?,
-        )
-        .map_err(|_| Alignment)?;
-        let e = dir
-            .iter()
-            .find(|e| e.section_id == k as u16)
-            .ok_or(Bounds)?;
+        let e = self.sections[k as usize].ok_or(Bounds)?;
         if e.codec != 0 {
             return Err(Unsupported);
         }
         data.get(e.offset as usize..(e.offset + e.stored_len) as usize)
             .ok_or(Bounds)
     }
+}
+impl Dict<'_> {
     pub fn metadata(&self) -> Result<&str, HeaderError> {
         std::str::from_utf8(self.section(Metadata)?).map_err(|_| InvalidIndex)
     }
@@ -126,6 +147,8 @@ impl<'a> Dict<'a> {
         let v = self.view().ok()?;
         v.name(*v.tn.get(i as usize)?)
     }
+}
+impl Indexed<'_> {
     fn view(&self) -> Result<View<'_>, HeaderError> {
         let get = |k| self.section(k);
         let muni = get(MuniTable)?;
@@ -163,6 +186,8 @@ impl<'a> Dict<'a> {
             rf: column(rsdt, 3)?,
         })
     }
+}
+impl Dict<'_> {
     #[cfg(not(feature = "reverse"))]
     pub fn reverse(&self, _lat: f64, _lon: f64, _options: ReverseOptions) -> ReverseResult {
         ReverseResult {

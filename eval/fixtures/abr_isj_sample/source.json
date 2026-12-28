@@ -1,0 +1,97 @@
+{
+  "name": "合成データ（実在の住所情報ではありません）",
+  "snapshot": 20260101,
+  "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample",
+  "license": "MIT OR Apache-2.0",
+  "processing": "Synthetic ABR/ISJ schema tests only",
+  "files": [
+    {
+      "kind": "mt_city",
+      "file": "mt_city.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_city.csv",
+      "snapshot": 20260101,
+      "sha256": "bfb2311b63f0307ddbdc2f01188ba5d160fcdfe93f69d6e8de3481794ceceeed",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_town",
+      "file": "mt_town.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_town.csv",
+      "snapshot": 20260101,
+      "sha256": "74351293bfec5e4e0d74449b7e66bf0428aa773298388ae15c921356801cc217",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_town_pos",
+      "file": "mt_town_pos.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_town_pos.csv",
+      "snapshot": 20260101,
+      "sha256": "d8ca10181bcac9a9a32f662dac5573dbd12c7ef940c8fce33e10ce415082b19d",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_rsdtdsp_blk",
+      "file": "mt_rsdtdsp_blk.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_rsdtdsp_blk.csv",
+      "snapshot": 20260101,
+      "sha256": "db88019ac023a04d0c141896142bec7784e6c0726a5720b7b010d2e97b08a106",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_rsdtdsp_blk_pos",
+      "file": "mt_rsdtdsp_blk_pos.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_rsdtdsp_blk_pos.csv",
+      "snapshot": 20260101,
+      "sha256": "9221cdc5c7a6882749e17aab0d958da81dd30bc41bc497c5f09a24f7f071c4ab",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_rsdtdsp_rsdt",
+      "file": "mt_rsdtdsp_rsdt.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_rsdtdsp_rsdt.csv",
+      "snapshot": 20260101,
+      "sha256": "490f0462e2e07f2bc0fa99d5b16f9d2a5bd4be6ad29eec1ce75f68b0c0243a35",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_rsdtdsp_rsdt_pos",
+      "file": "mt_rsdtdsp_rsdt_pos.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_rsdtdsp_rsdt_pos.csv",
+      "snapshot": 20260101,
+      "sha256": "810b4a30a9a94467412d903f064e210f46f3972bf24709ee9a56ed5b4883de3d",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_parcel",
+      "file": "mt_parcel.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_parcel.csv",
+      "snapshot": 20260101,
+      "sha256": "e7dd78f2af89db1c8816d62f2b286b83de90c1b844c0601710af04b398b3b289",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "mt_parcel_pos",
+      "file": "mt_parcel_pos.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/mt_parcel_pos.csv",
+      "snapshot": 20260101,
+      "sha256": "6af5e66bb3af2b3884339844215c4f420583865170d932d42e8b103b54b5afa2",
+      "encoding": "UTF-8"
+    },
+    {
+      "kind": "isj_town",
+      "file": "isj_town.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/isj_town.csv",
+      "snapshot": 20260101,
+      "sha256": "a7c98bc8d642eb1966a0e932aad29073ee7e8432bacffb8cac02d9daadb36529",
+      "encoding": "Shift_JIS"
+    },
+    {
+      "kind": "isj_block",
+      "file": "isj_block.csv",
+      "url": "https://github.com/soratochi/jgeocode/tree/main/eval/fixtures/abr_isj_sample/isj_block.csv",
+      "snapshot": 20260101,
+      "sha256": "7c9806c5254c0a120f46a30185d953c4a3b7b4e540674633d5ecbfd156f7bf34",
+      "encoding": "UTF-8"
+    }
+  ]
+}

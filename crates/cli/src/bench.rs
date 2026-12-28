@@ -1,0 +1,55 @@
+use super::*;
+use std::{hint::black_box, time::Instant};
+
+fn measure(d: &Dict<'_>, lines: &[&str]) -> Result<Value> {
+    let query = |s: &str| -> Result<()> {
+        black_box(d.try_forward(black_box(s))?);
+        Ok(())
+    };
+    for &s in lines.iter().cycle().take(1000) {
+        query(s)?
+    }
+    let count = lines.len() * 10000usize.div_ceil(lines.len());
+    let start = Instant::now();
+    for &s in lines.iter().cycle().take(count) {
+        query(s)?
+    }
+    let elapsed = start.elapsed();
+    let mut samples = Vec::with_capacity(count);
+    for &s in lines.iter().cycle().take(count) {
+        let t = Instant::now();
+        query(s)?;
+        samples.push(t.elapsed().as_nanos() as u64)
+    }
+    samples.sort_unstable();
+    let p = |n: usize| samples[(count * n).div_ceil(100) - 1];
+    Ok(
+        json!({"queries":count,"queries_per_second":count as f64/elapsed.as_secs_f64(),"p50_ns":p(50),"p95_ns":p(95),"p99_ns":p(99)}),
+    )
+}
+pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool) -> Result<()> {
+    let input = match path {
+        Some(p) => fs::read_to_string(p)?,
+        None => {
+            "東京都新宿区西新宿2-8-1\n未登録市\n京都府京都市中京区\n東京都八王子市三崎町4-11".into()
+        }
+    };
+    let mut lines: Vec<_> = input
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err("計測対象の住所がありません".into());
+    }
+    let unsorted = measure(d, &lines)?;
+    lines.sort_unstable();
+    let sorted = measure(d, &lines)?;
+    let result = json!({"input_count":lines.len(),"synthetic":path.is_none(),"warmup":1000,"unsorted":unsorted,"sorted":sorted});
+    if compact {
+        println!("{result}")
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?)
+    }
+    Ok(())
+}
