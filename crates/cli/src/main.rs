@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "jgeocode — オフライン日本住所検索
-  build <source-dir> <file.jagc>
-  bench [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
+  build [--profile lite|standard] <source-dir> <file.jagc>
+  bench [--mode reverse|forward] [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
   forward [--verify] [--json] <file.jagc> <address>
   attribution [--verify] <file.jagc>
   verify <file.jagc>
-  reverse <file.jagc> <lat> <lon>  (Phase 2 予定)
+  reverse <file.jagc> <lat> <lon> [--max-distance-m m] [--no-coastal-margin] [--strict-radius] [--verify] [--json]
 通常の forward と attribution は高速な open() を使用します。
 破損検証には jgeocode verify または --verify を指定してください。
 -h, --help, help   -V, --version";
@@ -74,6 +74,38 @@ fn run() -> Result<()> {
     }
     let mut verify = cmd == "verify";
     let mut as_json = false;
+    let mut options = ReverseOptions::default();
+    let mut lite = false;
+    let mut reverse = false;
+    if matches!(cmd.as_str(), "reverse" | "bench" | "build") {
+        let mut args = std::mem::take(&mut rest).into_iter();
+        while let Some(arg) = args.next() {
+            match (cmd.as_str(), arg.as_str()) {
+                ("build", "--profile") => {
+                    lite = match args.next().as_deref() {
+                        Some("lite") => true,
+                        Some("standard") => false,
+                        _ => return Err(HELP.into()),
+                    }
+                }
+                ("bench", "--mode") => {
+                    reverse = match args.next().as_deref() {
+                        Some("reverse") => true,
+                        Some("forward") => false,
+                        _ => return Err(HELP.into()),
+                    }
+                }
+                ("reverse", "--strict-radius") => options.allow_municipality_only = false,
+                ("reverse", "--no-coastal-margin") => options.allow_coastal_margin = false,
+                ("reverse", "--max-distance-m") => {
+                    options.max_distance_m = args.next().ok_or(HELP)?.parse()?
+                }
+                ("reverse", "--verify") => verify = true,
+                ("reverse", "--json") => as_json = true,
+                _ => rest.push(arg),
+            }
+        }
+    }
     if matches!(cmd.as_str(), "bench" | "forward" | "attribution") {
         while let Some(flag) = rest.first() {
             match flag.as_str() {
@@ -123,7 +155,7 @@ fn run() -> Result<()> {
         if !path.join("source.json").is_file() {
             return Err("入力ディレクトリに source.json がありません".into());
         }
-        let mut result = jgeocode_builder::build(path)?;
+        let mut result = jgeocode_builder::build_profile(path, lite, None)?;
         Dict::open_verified(&result.bytes)?;
         result.audit["smoke"] =
             json!({"verified":true,"forward":null,"ambiguous":null,"reverse":null,"sea":null});
@@ -156,7 +188,7 @@ fn run() -> Result<()> {
         Dict::open(&bytes)
     }?;
     match cmd.as_str() {
-        "bench" => bench::run(&d, rest.get(1), as_json)?,
+        "bench" => bench::run(&d, rest.get(1), as_json, reverse)?,
         "verify" | "attribution" => {
             let meta: Value = serde_json::from_str(d.metadata()?)?;
             if cmd == "verify" {
@@ -174,12 +206,26 @@ fn run() -> Result<()> {
             }
         }
         "reverse" => {
-            let result = d.reverse(
-                rest[1].parse()?,
-                rest[2].parse()?,
-                ReverseOptions::default(),
-            );
-            println!("{:?}", result.status)
+            let r = d.try_reverse(rest[1].parse()?, rest[2].parse()?, options)?;
+            if as_json {
+                let mut v = match r.status {
+                    ReverseStatus::Resolved(a) => {
+                        json!({"status":"Resolved","pref_code":a.pref_code,"lg_code":format!("{:06}",a.lg_code),"muni_idx":a.muni_idx,"match_level":format!("{:?}",a.match_level),"town_idx":a.town_idx,"machiaza_id":a.machiaza_id.map(|i|i.to_string()),"block_num":a.block_num,"block_sub":a.block_sub,"rsdt_num":a.rsdt_num,"rsdt_sub":a.rsdt_sub,"distance_m":a.distance_m,"coord_source":format!("{:?}",a.coord_source),"matched_coord":a.matched_coord.map(|c|c.to_f64())})
+                    }
+                    ReverseStatus::OutOfRadius {
+                        pref_code,
+                        lg_code,
+                        muni_idx,
+                    } => {
+                        json!({"status":"OutOfRadius","pref_code":pref_code,"lg_code":format!("{lg_code:06}"),"muni_idx":muni_idx})
+                    }
+                    s => json!({"status":format!("{s:?}")}),
+                };
+                v["warnings"] = json!(r.warnings.iter_names().map(|(n, _)| n).collect::<Vec<_>>());
+                println!("{v}")
+            } else {
+                println!("{:?} {:?}", r.status, r.warnings)
+            }
         }
         _ => unreachable!(),
     }

@@ -1,11 +1,7 @@
 use super::*;
 use std::{hint::black_box, time::Instant};
 
-fn measure(d: &Dict<'_>, lines: &[&str]) -> Result<Value> {
-    let query = |s: &str| -> Result<()> {
-        black_box(d.try_forward(black_box(s))?);
-        Ok(())
-    };
+fn measure<T: Copy>(lines: &[T], query: impl Fn(T) -> Result<()>) -> Result<Value> {
     for &s in lines.iter().cycle().take(1000) {
         query(s)?
     }
@@ -27,9 +23,10 @@ fn measure(d: &Dict<'_>, lines: &[&str]) -> Result<Value> {
         json!({"queries":count,"queries_per_second":count as f64/elapsed.as_secs_f64(),"p50_ns":p(50),"p95_ns":p(95),"p99_ns":p(99)}),
     )
 }
-pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool) -> Result<()> {
+pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool, reverse: bool) -> Result<()> {
     let input = match path {
         Some(p) => fs::read_to_string(p)?,
+        None if reverse => "35.6895,139.6917\n35.4,139.85\n35.61,139.77".into(),
         None => {
             "東京都新宿区西新宿2-8-1\n未登録市\n京都府京都市中京区\n東京都八王子市三崎町4-11".into()
         }
@@ -42,10 +39,35 @@ pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool) -> Result<()> {
     if lines.is_empty() {
         return Err("計測対象の住所がありません".into());
     }
-    let unsorted = measure(d, &lines)?;
-    lines.sort_unstable();
-    let sorted = measure(d, &lines)?;
-    let result = json!({"input_count":lines.len(),"synthetic":path.is_none(),"warmup":1000,"unsorted":unsorted,"sorted":sorted});
+    let (unsorted, sorted) = if reverse {
+        let mut coords = lines
+            .iter()
+            .map(|s| -> Result<(f64, f64)> {
+                let (a, b) = s.split_once(',').ok_or("lat,lon")?;
+                Ok((a.trim().parse()?, b.trim().parse()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let query = |(y, x)| {
+            let r = d.try_reverse(y, x, ReverseOptions::default())?;
+            if matches!(r.status, ReverseStatus::Unsupported) {
+                return Err("Unsupported".into());
+            }
+            black_box(r);
+            Ok(())
+        };
+        let u = measure(&coords, query)?;
+        coords.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        (u, measure(&coords, query)?)
+    } else {
+        let query = |s: &str| {
+            black_box(d.try_forward(black_box(s))?);
+            Ok(())
+        };
+        let u = measure(&lines, query)?;
+        lines.sort_unstable();
+        (u, measure(&lines, query)?)
+    };
+    let result = json!({"mode":if reverse{"reverse"}else{"forward"},"input_count":lines.len(),"synthetic":path.is_none(),"warmup":1000,"unsorted":unsorted,"sorted":sorted});
     if compact {
         println!("{result}")
     } else {

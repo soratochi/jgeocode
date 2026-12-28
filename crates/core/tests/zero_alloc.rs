@@ -104,4 +104,62 @@ fn zero_alloc() {
         }
         assert_eq!(COUNT.load(Relaxed), 0)
     }
+
+    #[cfg(feature = "reverse")]
+    {
+        use jgeocode_core::{ReverseOptions, ReverseStatus::*};
+        COUNT.store(0, Relaxed);
+        assert!(matches!(
+            d.try_reverse(35., 139., Default::default()).unwrap().status,
+            Unsupported
+        ));
+        assert_eq!(COUNT.load(Relaxed), 0);
+        for lite in [false, true] {
+            let bytes =
+                jgeocode_builder::build_profile("../../eval/fixtures/reverse_dict", lite, None)
+                    .unwrap()
+                    .bytes;
+            let dict = Dict::open_verified(&bytes).unwrap();
+            for (y, x, status) in [
+                (35.6895, 139.6917, 0),
+                (27.10002, 142.20002, 0),
+                (35.61, 139.77, 0),
+                (35.4, 139.85, 1),
+                (33.94, 135.94, 2),
+                (33.94, 135.94, 5),
+                (35.702, 139.702, 1),
+                (35.015, 140.015, 3),
+                (f64::NAN, 139., 4),
+            ] {
+                let o = ReverseOptions {
+                    allow_municipality_only: status != 2,
+                    ..Default::default()
+                };
+                COUNT.store(0, Relaxed);
+                for _ in 0..1000 {
+                    let r = std::hint::black_box(dict.try_reverse(y, x, o)).unwrap();
+                    if status == 5 {
+                        assert!(
+                            matches!(r.status,Resolved(ref a) if a.match_level==MatchLevel::Municipality)
+                        );
+                        assert!(
+                            r.warnings.contains(
+                                jgeocode_core::ReverseWarningFlags::NO_POINT_WITHIN_RADIUS
+                            )
+                        );
+                        continue;
+                    }
+                    assert!(matches!(
+                        (status, r.status),
+                        (0, Resolved(_))
+                            | (1, SeaOrOutside)
+                            | (2, OutOfRadius { .. })
+                            | (3, UndeterminedArea)
+                            | (4, InvalidInput)
+                    ));
+                }
+                assert_eq!(COUNT.load(Relaxed), 0)
+            }
+        }
+    }
 }

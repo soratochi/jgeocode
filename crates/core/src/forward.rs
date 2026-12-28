@@ -84,7 +84,7 @@ fn ranked<'i>(items: impl Iterator<Item = AmbiguousCandidate<'i>>) -> Vec<Ambigu
     v
 }
 type Towns = Candidates<TownCand, 64>;
-fn source(f: u8) -> CoordSource {
+pub(super) fn source(f: u8) -> CoordSource {
     match (f & 14) >> 1 {
         1 => CoordSource::AbrRsdt,
         2 => CoordSource::AbrBlock,

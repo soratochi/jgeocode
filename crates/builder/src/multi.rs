@@ -20,6 +20,11 @@ pub trait SpatialValidator {
 }
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
+    merged_same_coord: u64,
+    merged_different_coord: u64,
+    merged_missing_coord: u64,
+    rsdt_primary_overflow: u64,
+    rsdt_sub_overflow: u64,
     abolished: u64,
     future: u64,
     parent_cities: u64,
@@ -43,6 +48,35 @@ pub(super) struct Stats {
     kou_otsu: u64,
     max_expansion: usize,
     expansion_over_limit: u64,
+}
+// Masters iterate in ascending source ID order. Only a missing point can be replaced.
+fn merge<K: Ord>(
+    map: &mut BTreeMap<K, (bool, Option<Point>)>,
+    key: K,
+    p: Option<Point>,
+    stats: &mut Stats,
+) {
+    match map.entry(key) {
+        Entry::Vacant(v) => {
+            v.insert((false, p));
+        }
+        Entry::Occupied(mut v) => {
+            let (same, chosen) = v.get_mut();
+            match (*chosen, p) {
+                (Some(a), Some(b)) if a == b => {
+                    *same = true;
+                    stats.merged_same_coord += 1
+                }
+                (Some(_), Some(_)) => stats.merged_different_coord += 1,
+                _ => {
+                    stats.merged_missing_coord += 1;
+                    if chosen.is_none() {
+                        *chosen = p
+                    }
+                }
+            }
+        }
+    }
 }
 impl Stats {
     pub fn town(&mut self, r: &Row, count: usize) {
@@ -138,7 +172,7 @@ struct Origin {
 }
 type Number = (u32, u16);
 type Point = (i32, i32);
-type IsjCandidate = (Origin, String, String, Option<Point>);
+type IsjCandidate = (Origin, String, String);
 type IsjKey = (String, Option<Number>, Option<bool>);
 #[derive(Serialize, Deserialize, Debug)]
 enum Record {
@@ -153,6 +187,40 @@ struct Table {
     isj: BTreeMap<IsjKey, Vec<IsjCandidate>>,
 }
 struct Scratch(PathBuf);
+impl Scratch {
+    fn create() -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "jgeocode-{}-{stamp}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+#[test]
+fn parallel_scratch() {
+    let dirs: Vec<_> = (0..96)
+        .map(|_| std::thread::spawn(|| Scratch::create().unwrap()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    let paths: BTreeSet<_> = dirs.iter().map(|d| d.0.clone()).collect();
+    assert_eq!(paths.len(), 96);
+    drop(dirs);
+    assert!(paths.iter().all(|p| !p.exists()))
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -174,18 +242,27 @@ fn chome(s: &str) -> Option<u16> {
         .filter(|n| (1..=9999).contains(n))
         .or_else(|| (1..=99).find(|&n| kanji(n) == raw))
 }
+fn stripped(s: &str) -> &str {
+    s.strip_prefix("大字")
+        .or_else(|| s.strip_prefix('字'))
+        .unwrap_or(s)
+}
+fn abr_key(stem: &str, c: &str, k: &str) -> String {
+    let c = key_of(c);
+    let suffix = chome(&c).map_or(c, |n| format!("{n}丁目"));
+    format!("{}{}{}", stripped(&key_of(stem)), suffix, key_of(k))
+}
 fn strict(s: &str) -> String {
-    let k = key_of(s);
-    let k = k
-        .strip_prefix("大字")
-        .or_else(|| k.strip_prefix('字'))
-        .unwrap_or(&k);
-    if let Some(s) = k.strip_suffix("丁目") {
-        let stem = s.trim_end_matches(|c: char| {
-            c.is_ascii_digit() || "一二三四五六七八九十百千".contains(c)
-        });
-        if let Some(n) = chome(&k[stem.len()..]) {
-            return format!("{stem}{n}丁目");
+    let normalized = key_of(s);
+    let k = stripped(&normalized);
+    if let Some(prefix) = k.strip_suffix("丁目") {
+        let stem = prefix.trim_end_matches(|c: char| c.is_ascii_digit());
+        if stem.len() < prefix.len() {
+            return abr_key(stem, &k[stem.len()..], "");
+        }
+        let stem = prefix.trim_end_matches(|c: char| "一二三四五六七八九十百千".contains(c));
+        if !stem.ends_with('第') && !stem.is_empty() {
+            return abr_key(stem, &k[stem.len()..], "");
         }
     }
     k.into()
@@ -323,18 +400,11 @@ impl<'a> Input<'a> {
             None => 5.,
             Some(x) => x.as_f64().filter(|x| *x >= 0.).ok_or("invalid margin_km")?,
         };
-        let path = std::env::temp_dir().join(format!(
-            "jgeocode-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        fs::create_dir(&path)?;
+
         let mut this = Self {
             sources,
             cities: BTreeMap::new(),
-            tmp: Scratch(path),
+            tmp: Scratch::create()?,
             stats: Stats::default(),
             quarantine: vec![],
             validator,
@@ -564,7 +634,9 @@ impl<'a> Input<'a> {
             y < south - dy || y > north + dy || x < west - dx || x > east + dx
         }) {
             "town_distance"
-        } else if bounds.is_none() && self.validator.is_some_and(|v| !v.contains(lg, y, x)) {
+        } else if self.sources[o.file].kind.starts_with("isj_")
+            && self.validator.is_some_and(|v| !v.contains(lg, y, x))
+        {
             "polygon"
         } else {
             return Ok(Some(((y * 1e7).round() as i32, (x * 1e7).round() as i32)));
@@ -605,8 +677,7 @@ impl<'a> Input<'a> {
                 }
                 Record::Isj(key, a, b) => {
                     // Invalid coordinates still count towards key multiplicity.
-                    let point = self.point(lg, o, &a, &b, None)?;
-                    t.isj.entry(key).or_default().push((o, a, b, point));
+                    t.isj.entry(key).or_default().push((o, a, b));
                 }
             }
         }
@@ -620,8 +691,9 @@ impl<'a> Input<'a> {
         } = self.read(lg)?;
         let city = &self.cities[&lg].1;
         let mut towns = BTreeMap::new();
+        let mut keys = BTreeMap::new();
         let mut blocks = BTreeMap::new();
-        let mut houses = BTreeMap::<_, Vec<_>>::new();
+        let mut houses = BTreeMap::<_, BTreeMap<_, _>>::new();
         let mut names = BTreeMap::<String, usize>::new();
         let mut block_ids = BTreeMap::new();
         // Enum order places parents before children, regardless of file or CSV ordering.
@@ -633,7 +705,9 @@ impl<'a> Input<'a> {
                     if (t == 0) != town.is_empty() {
                         return Err(format!("invalid town at {o:?}").into());
                     }
-                    *names.entry(strict(&town)).or_default() += 1;
+                    let name = abr_key(&stem, &c, &k);
+                    keys.insert(t, name.clone());
+                    *names.entry(name).or_default() += 1;
                     let n = if k.is_empty() && !stem.is_empty() {
                         chome(&key_of(&c))
                     } else {
@@ -672,6 +746,23 @@ impl<'a> Input<'a> {
                         self.stats.system_mismatch += 1;
                         continue;
                     }
+                    if house {
+                        let primary = key_of(&a);
+                        let (main, embedded) = primary.split_once('-').unwrap_or((&primary, "0"));
+                        let branch = if b.is_empty() {
+                            embedded.to_owned()
+                        } else {
+                            key_of(&b)
+                        };
+                        if main.parse::<u64>().is_ok_and(|n| n >= 1 << 20) {
+                            self.stats.rsdt_primary_overflow += 1;
+                            continue;
+                        }
+                        if branch.parse::<u64>().is_ok_and(|n| n >= 4096) {
+                            self.stats.rsdt_sub_overflow += 1;
+                            continue;
+                        }
+                    }
                     let Some((n, sub)) = num(&a).and_then(|(n, s)| {
                         if b.is_empty() {
                             Some((n, s))
@@ -693,7 +784,7 @@ impl<'a> Input<'a> {
                             self.stats.excluded_children += 1;
                             continue;
                         };
-                        houses.entry(key).or_default().push((n, sub, p));
+                        merge(houses.entry(key).or_default(), (n, sub), p, &mut self.stats);
                     } else {
                         self.stats.number(n.into(), sub.into());
                         if !c.is_empty() {
@@ -701,9 +792,7 @@ impl<'a> Input<'a> {
                             continue;
                         }
                         let key = (t, (n, sub));
-                        if let Some((prev, _)) = blocks.insert(key, (o, p)) {
-                            return Err(self.conflict(prev, o));
-                        }
+                        merge(&mut blocks, key, p, &mut self.stats);
                         if !parcel {
                             block_ids.insert((t, blk), key);
                         }
@@ -714,8 +803,19 @@ impl<'a> Input<'a> {
         }
         self.stats.excluded_children += positions.len() as u64;
         let mut rows = vec![];
+        if towns.is_empty() {
+            rows.push(Row {
+                no_town: true,
+                lg_code: lg,
+                pref: city.pref.clone(),
+                county: city.county.clone(),
+                city: city.city.clone(),
+                ward: city.ward.clone(),
+                ..Default::default()
+            })
+        }
         for (t, mut town) in towns {
-            let name = strict(&town.town);
+            let name = keys.remove(&t).ok_or("missing structured key")?;
             let unique = names[&name] == 1 && !name.is_empty();
             let range = (t, (0, 0))..=(t, (u32::MAX, u16::MAX));
             let mut bounds: Option<[f64; 4]> = None;
@@ -725,7 +825,7 @@ impl<'a> Input<'a> {
                         .get(key)
                         .into_iter()
                         .flatten()
-                        .filter_map(|x| x.2.as_ref()),
+                        .filter_map(|(_, (_, p))| p.as_ref()),
                 ) {
                     let (y, x) = (a as f64 / 1e7, b as f64 / 1e7);
                     let r = bounds.get_or_insert([y, y, x, x]);
@@ -746,10 +846,7 @@ impl<'a> Input<'a> {
                     self.stats.isj_existing += 1;
                     return Ok(None);
                 }
-                let (o, a, b, p) = &items[0];
-                if p.is_none() || bounds.is_none() {
-                    return Ok(*p);
-                }
+                let (o, a, b) = items.first().ok_or("empty candidate")?;
                 self.point(lg, *o, a, b, bounds)
             };
             if let Some((a, b)) = supplement(None, town.lat_e7.is_none())? {
@@ -758,17 +855,20 @@ impl<'a> Input<'a> {
                 town.town_isj = true
             }
             let start = rows.len();
-            for (key, (_, p)) in blocks.range(range) {
+            for (key, (same, p)) in blocks.range(range) {
                 let mut row = town.clone();
                 (row.block, row.branch) = key.1;
                 let extra = supplement(Some(key.1), p.is_none())?;
+                row.block_same = *same;
                 row.block_isj = extra.is_some();
                 let point = p.or(extra);
                 row.block_lat = point.map(|p| p.0);
                 row.block_lon = point.map(|p| p.1);
-                if let Some(mut list) = houses.remove(key) {
-                    list.sort_unstable();
-                    row.houses = list;
+                if let Some(list) = houses.remove(key) {
+                    row.houses = list
+                        .into_iter()
+                        .map(|((n, sub), (same, p))| (n, sub, p, same))
+                        .collect();
                 }
                 rows.push(row);
             }

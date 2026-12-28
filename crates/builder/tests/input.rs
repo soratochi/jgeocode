@@ -65,3 +65,26 @@ fn manifest_and_conflicts() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn polygon_rejects_offshore_and_foreign_isj() {
+    let dir = std::env::temp_dir().join(format!("jgeocode-geo-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for e in fs::read_dir("../../eval/fixtures/abr_isj_sample").unwrap() {
+        let e = e.unwrap();
+        fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    let g = json!({"type":"FeatureCollection","features":[
+    {"type":"Feature","properties":{"N03_007":"14101"},"geometry":{"type":"Polygon","coordinates":[[[138.999,34.999],[139.0015,34.999],[139.0015,35.0015],[138.999,35.0015],[138.999,34.999]]]}},
+    {"type":"Feature","properties":{"N03_007":"14104"},"geometry":{"type":"Polygon","coordinates":[[[139.0015,35.0015],[139.0025,35.0015],[139.0025,35.0025],[139.0015,35.0025],[139.0015,35.0015]]]}}
+    ]});
+    fs::write(dir.join("boundary.geojson"), g.to_string()).unwrap();
+    let b = build(&dir).unwrap();
+    assert_eq!(b.audit["stats"]["polygon_checked"], true);
+    for lat in ["35.002", "35.003"] {
+        assert!(b.quarantine.iter().any(|v| v["lat"] == lat
+            && v["reason"] == "polygon"
+            && v["kind"].as_str().unwrap().starts_with("isj_")))
+    }
+    fs::remove_dir_all(dir).unwrap()
+}

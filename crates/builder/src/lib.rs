@@ -1,4 +1,6 @@
 mod multi;
+mod spatial;
+mod tree;
 pub use multi::SpatialValidator;
 mod trie;
 use bytemuck::{Pod, Zeroable};
@@ -11,6 +13,10 @@ use trie::*;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Deserialize, Debug, Clone, Default)]
 struct Row {
+    #[serde(skip)]
+    no_town: bool,
+    #[serde(skip)]
+    block_same: bool,
     // Multi-file input stores the address text once per block.
     #[serde(skip)]
     houses: Vec<House>,
@@ -44,7 +50,7 @@ struct Row {
     rsdt_lat: Option<i32>,
     rsdt_lon: Option<i32>,
 }
-type House = (u32, u16, Option<(i32, i32)>);
+type House = (u32, u16, Option<(i32, i32)>, bool);
 fn align(v: &mut Vec<u8>) {
     v.resize(v.len().next_multiple_of(64), 0)
 }
@@ -199,6 +205,26 @@ fn kanji(n: u16) -> String {
     }
     out
 }
+fn spellings(name: &str) -> Vec<String> {
+    let mut v = vec![];
+    for (a, b) in [
+        ('ヶ', 'ケ'),
+        ('ケ', 'ヶ'),
+        ('が', 'ヶ'),
+        ('ヶ', 'が'),
+        ('ノ', '之'),
+        ('之', 'ノ'),
+        ('髙', '高'),
+        ('高', '髙'),
+        ('﨑', '崎'),
+        ('崎', '﨑'),
+    ] {
+        if name.contains(a) {
+            v.push(name.replace(a, &b.to_string()))
+        }
+    }
+    v
+}
 fn jo(stem: &str) -> Option<[String; 3]> {
     let s = key_of(stem);
     let mut it = s.chars();
@@ -304,6 +330,13 @@ pub fn build_with_validator(
     dir: impl AsRef<Path>,
     validator: Option<&dyn SpatialValidator>,
 ) -> Result<Build> {
+    build_profile(dir, false, validator)
+}
+pub fn build_profile(
+    dir: impl AsRef<Path>,
+    lite: bool,
+    external: Option<&dyn SpatialValidator>,
+) -> Result<Build> {
     let dir = dir.as_ref();
     let raw_source = fs::read(dir.join("source.json"))?;
     let mut source: Value = serde_json::from_slice(
@@ -317,6 +350,12 @@ pub fn build_with_validator(
         }
     }
     let snapshot = source["snapshot"].as_u64().ok_or("snapshot")?.try_into()?;
+    let geo = spatial::Land::load(dir, &source)?;
+    if lite && geo.is_none() {
+        return Err("lite requires boundary.geojson".into());
+    }
+    let validator = external.or(geo.as_ref().map(|g| g as &dyn SpatialValidator));
+    let mut tree = tree::Tree::default();
     let mut input = source
         .get("files")
         .map(|_| multi::Input::new(dir, &source, snapshot, validator))
@@ -350,7 +389,11 @@ pub fn build_with_validator(
         } else {
             legacy(dir, &mut source)?
         };
-        records += rows.iter().map(|r| r.houses.len().max(1)).sum::<usize>();
+        records += rows
+            .iter()
+            .filter(|r| !r.no_town)
+            .map(|r| r.houses.len().max(1))
+            .sum::<usize>();
         for group in rows.chunk_by(|a, b| a.lg_code == b.lg_code) {
             let r = &group[0];
             let m = u16::try_from(lg.len())?;
@@ -366,18 +409,36 @@ pub fn build_with_validator(
                 _ => 0,
             };
             names.push(pool.span(&format!("{}{}{}{}", r.pref, r.county, r.city, r.ward), mf)?);
+            let mut points = vec![];
+            let mut add = |p: Option<CoordE7>, id: usize, level: u8, src: u8, same: bool| {
+                if geo.is_some() && !lite {
+                    if let Some(p) = p {
+                        points.push(RevPoint {
+                            lat_e7: p.lat_e7,
+                            lon_e7: p.lon_e7,
+                            ref_id: id as u32,
+                            level_and_flags: level
+                                | (src << 3)
+                                | if same { HAS_COINCIDENT_POINTS } else { 0 },
+                            reserved: [0; 3],
+                        })
+                    }
+                }
+            };
             let mut tk = Keys::new();
             let mut missing = u32::MAX;
             let mut stems = BTreeMap::<(String, u16), Vec<ChomeEntry>>::new();
             let mut expansions = BTreeMap::<u32, usize>::new();
             let mut kyoto = BTreeMap::new();
-            for town in group.chunk_by(|a, b| a.machiaza_id == b.machiaza_id) {
+            let actual = if r.no_town { &[][..] } else { group };
+            for town in actual.chunk_by(|a, b| a.machiaza_id == b.machiaza_id) {
                 let r = &town[0];
                 let t = u32::try_from(ids.len())?;
                 if mf == HAS_KYOTO_TOORINA {
                     *kyoto.entry(&r.town).or_insert(0) += 1;
                 }
                 let base = coord(r.lat_e7, r.lon_e7)?;
+                add(base, t as usize, 3, if r.town_isj { 4 } else { 3 }, false);
                 parents.push(m);
                 ids.push(r.machiaza_id);
                 tn.push(pool.span(&r.town, 0)?);
@@ -409,13 +470,27 @@ pub fn build_with_validator(
                     {
                         tk.add(short.into(), 0, post(IS_ALIAS | OAZA_OMITTED))
                     }
-                    let alt = r.aliases.split('|').filter(|x| !x.is_empty());
+                    let generated = spellings(if r.chome.is_some() { &r.stem } else { &r.town });
+                    let alt = r
+                        .aliases
+                        .split('|')
+                        .filter(|x| !x.is_empty())
+                        .chain(generated.iter().map(String::as_str));
                     if let Some(n) = r.chome {
                         let mut variants = BTreeMap::new();
                         for (stem, f) in
                             std::iter::once((r.stem.as_str(), 0)).chain(alt.map(|x| (x, IS_ALIAS)))
                         {
                             variants.entry(key_of(stem)).or_insert(f);
+                            if let Some(short) = stem
+                                .strip_prefix("大字")
+                                .or_else(|| stem.strip_prefix('字'))
+                                .filter(|s| !s.is_empty())
+                            {
+                                variants
+                                    .entry(key_of(short))
+                                    .or_insert(IS_ALIAS | OAZA_OMITTED);
+                            }
                             if mf & HAS_HOKKAIDO_JO != 0 {
                                 if let Some(forms) = jo(stem) {
                                     for form in forms {
@@ -455,6 +530,13 @@ pub fn build_with_validator(
                         metrics.number(b.block.into(), b.branch.into())
                     }
                     let point = coord(b.block_lat, b.block_lon)?;
+                    add(
+                        point,
+                        bk.len(),
+                        4,
+                        if b.block_isj { 4 } else { 2 },
+                        b.block_same,
+                    );
                     bk.push((u64::from(b.block) << 16) | u64::from(b.branch));
                     bd.push(base, point, 10, &mut overflow)?;
                     if b.block_isj {
@@ -462,13 +544,19 @@ pub fn build_with_validator(
                         *f = 8 | (*f & FLAG_COORD_OVERFLOW);
                     }
                     for s in block {
-                        let single = s
-                            .rsdt
-                            .map(|n| (n, s.rsdt_sub.unwrap_or(0), s.rsdt_lat.zip(s.rsdt_lon)));
+                        let single = s.rsdt.map(|n| {
+                            (
+                                n,
+                                s.rsdt_sub.unwrap_or(0),
+                                s.rsdt_lat.zip(s.rsdt_lon),
+                                false,
+                            )
+                        });
                         if s.rsdt.is_some() && s.rsdt_lat.is_some() != s.rsdt_lon.is_some() {
                             return Err("invalid coordinate pair".into());
                         }
-                        for (n, sub, p) in single.into_iter().chain(s.houses.iter().copied()) {
+                        for (n, sub, p, same) in single.into_iter().chain(s.houses.iter().copied())
+                        {
                             let sub = u32::from(sub);
                             if n >= 1 << 20 || sub >= 4096 {
                                 return Err("rsdt out of range".into());
@@ -484,6 +572,7 @@ pub fn build_with_validator(
                                 .map(|(a, b)| coord(Some(a), Some(b)))
                                 .transpose()?
                                 .flatten();
+                            add(q, rk.len() - 1, 5, 1, same);
                             rd.push(point, q, 1, &mut overflow)?;
                         }
                     }
@@ -535,7 +624,7 @@ pub fn build_with_validator(
             }
             let stats = input.as_mut().map_or(&mut metrics, |x| &mut x.stats);
             stats.kyoto(kyoto.values().filter(|&&n| n > 1).sum());
-            for (idx, town) in group
+            for (idx, town) in actual
                 .chunk_by(|a, b| a.machiaza_id == b.machiaza_id)
                 .enumerate()
             {
@@ -547,6 +636,7 @@ pub fn build_with_validator(
                         .unwrap_or_default(),
                 )
             }
+            tree.pack(points)?;
             roots.push(tt.insert(tk)?);
             empty.push(missing);
             towns.push(ids.len().try_into()?);
@@ -589,9 +679,9 @@ pub fn build_with_validator(
         .as_object_mut()
         .unwrap()
         .extend(serde_json::to_value(metrics)?.as_object().unwrap().clone());
-    let meta = json!({"profile":"Standard-Raw","source":source,"stats":stats});
+    let meta = json!({"profile":if lite{"Lite"}else{"Standard-Raw"},"source":source,"stats":stats});
     use SectionKind::*;
-    let sections = [
+    let mut sections = vec![
         (Metadata, serde_json::to_vec(&meta)?),
         (StringPool, pool.v),
         (TrieMuni, mt.finish()?),
@@ -606,7 +696,7 @@ pub fn build_with_validator(
                 col(&roots),
                 col(&empty),
                 col(&towns),
-                col(&vec![0u32; lg.len() + 1]),
+                col(&tree.offsets),
             ])?,
         ),
         (
@@ -637,11 +727,28 @@ pub fn build_with_validator(
         ),
         (CoordOverflow, col(&overflow).1.to_vec()),
     ];
-    let mut bytes = vec![0; 64 + 32 * sections.len()];
     let mut audit = meta;
+    let mut profile_flags = (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits();
+    if let Some(land) = geo {
+        profile_flags |= ProfileFlags::HAS_REV.bits();
+        let grid = land.grid(&lg)?;
+        audit["spatial"] = grid.stats();
+        audit["spatial"]["coincident_points"] = json!(
+            tree.duplicates as u64
+                + audit["stats"]["merged_same_coord"]
+                    .as_u64()
+                    .unwrap_or_default()
+        );
+        audit["spatial"]["polygon_checked"] = json!(polygon);
+        sections.append(&mut grid.sections()?);
+        if !lite {
+            sections.push((RevPoints, tree.section()?))
+        }
+    }
+    let mut bytes = vec![0; 64 + 32 * sections.len()];
     let h = FileHeader {
         section_count: sections.len() as u16,
-        profile_flags: (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits(),
+        profile_flags,
         abr_snapshot_yyyymmdd: snapshot,
         ..FileHeader::zeroed()
     };
