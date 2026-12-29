@@ -433,7 +433,7 @@ impl View<'_> {
             } else {
                 AddressSystem::Chiban
             };
-            {
+            if !self.lite {
                 end += skip(s.rest(end), true);
                 self.numbers(s, t, &mut end, &mut a, &mut w)
             }

@@ -113,6 +113,13 @@ fn manifest_and_conflicts() {
         fs::write(&path, data).unwrap();
         write(&changed);
         let error = build(&dir).err().unwrap().to_string();
+        if name == "mt_parcel" {
+            changed["omit_conflicting_parcel_ids"] = json!(true);
+            write(&changed);
+            let result = build(&dir).unwrap();
+            assert_eq!(result.audit["stats"]["omitted_parcel_ids"], 1);
+            assert_eq!(result.audit["stats"]["omitted_parcel_rows"], 2);
+        }
         if name == "mt_town" && extra.starts_with("141011") {
             changed["prefer_residential"] = json!(true);
             write(&changed);

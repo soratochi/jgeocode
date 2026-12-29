@@ -63,6 +63,11 @@ impl<'a> Dict<'a> {
                 *slot = Some(*entry)
             }
         }
+        let present = |k: SectionKind| sections.get(k as usize).is_some_and(Option::is_some);
+        let flags = ProfileFlags::from_bits_retain(header.profile_flags);
+        if !flags.matches_sections(present) {
+            return Err(InvalidIndex);
+        }
         let cached = Cached::new(Indexed { storage, sections }, |owner| owner.view());
         let dict = Self { cached, header };
         if verified {
@@ -74,22 +79,7 @@ impl<'a> Dict<'a> {
                 return Err(InvalidIndex);
             }
             view.verify()?;
-            let present = |k: SectionKind| {
-                dict.cached
-                    .borrow_owner()
-                    .sections
-                    .get(k as usize)
-                    .is_some_and(Option::is_some)
-            };
-            let has = header.profile_flags & 4 != 0;
-            if [GridL1, GridL2, BoundaryGeom]
-                .into_iter()
-                .any(|k| present(k) != has)
-                || !has && present(RevPoints)
-            {
-                return Err(InvalidIndex);
-            }
-            if has {
+            if flags.contains(ProfileFlags::HAS_REV) {
                 view.spatial.as_ref().ok_or(Bounds)?.verify(view)?;
             }
             dict.metadata()?;
@@ -119,7 +109,7 @@ impl<'a> Dict<'a> {
             (BoundaryGeom, &[8, 12, 8, 4]),
             (RevPoints, &[16, 24, 16]),
         ] {
-            if k as u16 >= GridL1 as u16
+            if k as u16 >= BlockSoA as u16
                 && self
                     .cached
                     .borrow_owner()
@@ -184,19 +174,30 @@ impl Dict<'_> {
     }
 }
 impl Indexed<'_> {
+    fn optional(&self, k: SectionKind) -> Result<Option<&[u8]>, HeaderError> {
+        self.sections
+            .get(k as usize)
+            .ok_or(Bounds)?
+            .map(|_| self.section(k))
+            .transpose()
+    }
     fn view(&self) -> Result<View<'_>, HeaderError> {
         let get = |k| self.section(k);
         let muni = get(MuniTable)?;
         let town = get(TownSoA)?;
-        let block = get(BlockSoA)?;
-        let rsdt = get(RsdtSoA)?;
+        let block = self.optional(BlockSoA)?;
+        let rsdt = self.optional(RsdtSoA)?;
         Ok(View {
+            lite: block.is_none(),
             spatial: spatial::Spatial::read(self)?,
             pool: get(StringPool)?,
             mt: Trie::read(get(TrieMuni)?)?,
             tt: Trie::read(get(TrieTown)?)?,
             chomes: bytemuck::try_cast_slice(get(ChomeTable)?).map_err(|_| Alignment)?,
-            overflow: bytemuck::try_cast_slice(get(CoordOverflow)?).map_err(|_| Alignment)?,
+            overflow: match self.optional(CoordOverflow)? {
+                Some(data) => bytemuck::try_cast_slice(data).map_err(|_| Alignment)?,
+                None => &[],
+            },
             lg: column(muni, 0)?,
             pref: column(muni, 1)?,
             names: column(muni, 2)?,
@@ -211,15 +212,30 @@ impl Indexed<'_> {
             lon: column(town, 4)?,
             flags: column(town, 5)?,
             blocks: column(town, 6)?,
-            bk: column(block, 0)?,
-            by: column(block, 1)?,
-            bx: column(block, 2)?,
-            bf: column(block, 3)?,
-            addresses: column(block, 4)?,
-            rk: column(rsdt, 0)?,
-            ry: column(rsdt, 1)?,
-            rx: column(rsdt, 2)?,
-            rf: column(rsdt, 3)?,
+            bk: block
+                .map(|data| column(data, 0))
+                .transpose()?
+                .unwrap_or(&[]),
+            by: block
+                .map(|data| column(data, 1))
+                .transpose()?
+                .unwrap_or(&[]),
+            bx: block
+                .map(|data| column(data, 2))
+                .transpose()?
+                .unwrap_or(&[]),
+            bf: block
+                .map(|data| column(data, 3))
+                .transpose()?
+                .unwrap_or(&[]),
+            addresses: block
+                .map(|data| column(data, 4))
+                .transpose()?
+                .unwrap_or(&[0]),
+            rk: rsdt.map(|data| column(data, 0)).transpose()?.unwrap_or(&[]),
+            ry: rsdt.map(|data| column(data, 1)).transpose()?.unwrap_or(&[]),
+            rx: rsdt.map(|data| column(data, 2)).transpose()?.unwrap_or(&[]),
+            rf: rsdt.map(|data| column(data, 3)).transpose()?.unwrap_or(&[]),
         })
     }
 }
@@ -254,6 +270,7 @@ impl Storage<'_> {
     }
 }
 struct View<'a> {
+    lite: bool,
     spatial: Option<spatial::Spatial<'a>>,
     pool: &'a [u8],
     mt: Trie<'a, u16>,

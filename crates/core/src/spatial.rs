@@ -183,3 +183,21 @@ impl<'a> Spatial<'a> {
         check(next == self.nodes.len() && offset == self.points.len())
     }
 }
+
+#[cfg(feature = "reverse")]
+pub(super) fn owner_in(
+    offsets: &[u32],
+    id: u32,
+    parents: std::ops::Range<usize>,
+) -> Result<usize, HeaderError> {
+    let local = offsets.get(parents.start..=parents.end).ok_or(Bounds)?;
+    Ok(parents.start + owner(local, id)?)
+}
+#[cfg(all(test, feature = "reverse"))]
+#[test]
+fn empty_parent_ranges() {
+    let offsets = [0, 0, 4, 4, 6];
+    assert_eq!(owner_in(&offsets, 3, 0..3).unwrap(), 1);
+    assert_eq!(owner_in(&offsets, 4, 2..4).unwrap(), 3);
+    assert!(owner_in(&offsets, 4, 0..3).is_err());
+}

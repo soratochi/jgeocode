@@ -20,6 +20,8 @@ pub trait SpatialValidator {
 }
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
+    omitted_parcel_ids: u64,
+    omitted_parcel_rows: u64,
     ambiguous_position_ids: u64,
     dual_system_towns: u64,
     merged_same_coord: u64,
@@ -229,6 +231,7 @@ impl Drop for Scratch {
     }
 }
 pub(super) struct Input<'a> {
+    omit_conflicting_parcel_ids: bool,
     omit_ambiguous_positions: bool,
     prefer_residential: bool,
     sources: Vec<Source>,
@@ -236,7 +239,7 @@ pub(super) struct Input<'a> {
     tmp: Scratch,
     pub stats: Stats,
     pub quarantine: Vec<Value>,
-    validator: Option<&'a dyn SpatialValidator>,
+    pub(super) validator: Option<&'a dyn SpatialValidator>,
     margin: f64,
 }
 fn chome(s: &str) -> Option<u16> {
@@ -406,6 +409,11 @@ impl<'a> Input<'a> {
         };
 
         let mut this = Self {
+            omit_conflicting_parcel_ids: source
+                .get("omit_conflicting_parcel_ids")
+                .map(|v| v.as_bool().ok_or("invalid omit_conflicting_parcel_ids"))
+                .transpose()?
+                .unwrap_or(false),
             prefer_residential: source
                 .get("prefer_residential")
                 .map(|v| v.as_bool().ok_or("invalid prefer_residential"))
@@ -673,6 +681,8 @@ impl<'a> Input<'a> {
     fn read(&mut self, lg: u32) -> Result<Table> {
         let mut t = Table::default();
         let mut ambiguous = BTreeSet::new();
+        let mut parcel_counts = BTreeMap::new();
+        let mut rejected = BTreeSet::new();
         let mut dual = BTreeSet::new();
         let path = self.tmp.0.join(lg.to_string());
         if !path.try_exists()? {
@@ -683,33 +693,44 @@ impl<'a> Input<'a> {
         for row in stream {
             let (o, r) = row?;
             match r {
-                Record::Master(id, attr) => match t.masters.entry(id) {
-                    Entry::Vacant(v) => {
-                        v.insert((o, attr));
+                Record::Master(id, attr) => {
+                    if self.omit_conflicting_parcel_ids && matches!(id, Id::Parcel(..)) {
+                        *parcel_counts.entry(id.clone()).or_insert(0u64) += 1;
                     }
-                    Entry::Occupied(mut v) => {
-                        // ABR can list both systems under a single town ID. The current
-                        // dictionary has just one system bit. Only project on explicit request.
-                        if self.prefer_residential {
-                            if let (Attr::Town(a, b, c, x), Attr::Town(d, e, f, y)) =
-                                (&v.get().1, &attr)
-                            {
-                                if (a, b, c) == (d, e, f) && x != y {
-                                    if dual.insert(v.key().clone()) {
-                                        self.stats.dual_system_towns += 1;
+                    match t.masters.entry(id) {
+                        Entry::Vacant(v) => {
+                            v.insert((o, attr));
+                        }
+                        Entry::Occupied(mut v) => {
+                            // ABR can list both systems under a single town ID. The current
+                            // dictionary has just one system bit. Only project on explicit request.
+                            if self.prefer_residential {
+                                if let (Attr::Town(a, b, c, x), Attr::Town(d, e, f, y)) =
+                                    (&v.get().1, &attr)
+                                {
+                                    if (a, b, c) == (d, e, f) && x != y {
+                                        if dual.insert(v.key().clone()) {
+                                            self.stats.dual_system_towns += 1;
+                                        }
+                                        if *y {
+                                            v.insert((o, attr));
+                                        }
+                                        continue;
                                     }
-                                    if *y {
-                                        v.insert((o, attr));
-                                    }
-                                    continue;
                                 }
                             }
-                        }
-                        if v.get().1 != attr {
-                            return Err(self.conflict(v.get().0, o));
+                            if v.get().1 != attr {
+                                if self.omit_conflicting_parcel_ids
+                                    && matches!(v.key(), Id::Parcel(..))
+                                {
+                                    rejected.insert(v.key().clone());
+                                    continue;
+                                }
+                                return Err(self.conflict(v.get().0, o));
+                            }
                         }
                     }
-                },
+                }
                 Record::Position(id, a, b) => {
                     let p = self.point(lg, o, &a, &b, None)?;
                     if ambiguous.contains(&id) {
@@ -739,6 +760,12 @@ impl<'a> Input<'a> {
                     t.isj.entry(key).or_default().push((o, a, b));
                 }
             }
+        }
+        for id in rejected {
+            self.stats.omitted_parcel_ids += 1;
+            self.stats.omitted_parcel_rows += parcel_counts[&id];
+            t.masters.remove(&id);
+            t.positions.remove(&id);
         }
         Ok(t)
     }

@@ -82,55 +82,66 @@ impl Search {
         if idx.tree_height == 0 {
             return Err(InvalidIndex);
         }
-        // One cursor per level, no sibling queue.
-        let mut stack = arrayvec::ArrayVec::<(u32, u16, u16), MAX_RTREE_HEIGHT>::new();
-        stack
-            .try_push((idx.root_node, 0, idx.tree_height))
-            .map_err(|_| Bounds)?;
-        while let Some((id, cursor, height)) = stack.pop() {
+        // One sorted sibling list per level, nearest child at the back.
+        type Queue = arrayvec::ArrayVec<(f64, u32), 16>;
+        let mut stack = arrayvec::ArrayVec::<Queue, MAX_RTREE_HEIGHT>::new();
+        let mut root = Queue::new();
+        root.push((0., idx.root_node));
+        stack.try_push(root).map_err(|_| Bounds)?;
+        while !stack.is_empty() {
+            let height = idx.tree_height as usize + 1 - stack.len();
+            let Some((lower, id)) = stack.last_mut().and_then(|q| q.pop()) else {
+                stack.pop();
+                continue;
+            };
+            // Equality can still improve the level / ref_id tie-break.
+            if lower > self.limit {
+                continue;
+            }
             let n = at(s.nodes, id as usize)?;
-            if n.child_count > 16
-                || n.child_count == 0
+            if !(1..=16).contains(&n.child_count)
                 || n.is_leaf != u8::from(height == 1)
                 || n.min_lat_e7 > n.max_lat_e7
                 || n.min_lon_e7 > n.max_lon_e7
             {
                 return Err(InvalidIndex);
             }
-            if cursor == 0 {
-                let kx = if self.wide {
-                    self.kx.min(
-                        6378137.
-                            * 1e-7f64.to_radians()
-                            * (n.max_lat_e7 as f64 * 1e-7).to_radians().cos().abs(),
-                    )
-                } else {
-                    self.kx
-                };
-                if self.distance(
-                    self.y.clamp(n.min_lat_e7, n.max_lat_e7),
-                    self.x.clamp(n.min_lon_e7, n.max_lon_e7),
-                    kx,
-                ) > self.limit
-                {
-                    continue;
-                }
-            }
             if height == 1 {
                 for &p in span(s.points, n.child_start, n.child_count).ok_or(Bounds)? {
                     self.consider(p)
                 }
-            } else if cursor < n.child_count {
-                stack
-                    .try_push((id, cursor + 1, height))
-                    .map_err(|_| Bounds)?;
-                stack
-                    .try_push((
-                        n.child_start.checked_add(cursor.into()).ok_or(Bounds)?,
-                        0,
-                        height - 1,
-                    ))
-                    .map_err(|_| Bounds)?;
+                continue;
+            }
+            let mut children = Queue::new();
+            for offset in 0..n.child_count {
+                let next = n.child_start.checked_add(offset.into()).ok_or(Bounds)?;
+                let c = at(s.nodes, next as usize)?;
+                if c.min_lat_e7 > c.max_lat_e7 || c.min_lon_e7 > c.max_lon_e7 {
+                    return Err(InvalidIndex);
+                }
+                let kx = if self.wide {
+                    self.kx.min(
+                        6378137.
+                            * 1e-7f64.to_radians()
+                            * (c.max_lat_e7 as f64 * 1e-7).to_radians().cos().abs(),
+                    )
+                } else {
+                    self.kx
+                };
+                let min_dist2 = self.distance(
+                    self.y.clamp(c.min_lat_e7, c.max_lat_e7),
+                    self.x.clamp(c.min_lon_e7, c.max_lon_e7),
+                    kx,
+                );
+                if min_dist2 <= self.limit {
+                    let pos = children.partition_point(|&(d, _)| d > min_dist2);
+                    children
+                        .try_insert(pos, (min_dist2, next))
+                        .map_err(|_| Bounds)?;
+                }
+            }
+            if !children.is_empty() {
+                stack.try_push(children).map_err(|_| Bounds)?;
             }
         }
         Ok(())
@@ -241,17 +252,30 @@ impl Dict<'_> {
             q.tree(s, at(index, m)?)?
         } else {
             *w |= W::LITE_PROFILE_TOWN_ONLY;
+            let mut coincident = false;
             for t in towns.clone() {
                 let f = *at(v.flags, t)? & 14;
                 if f != 0 {
-                    q.consider(RevPoint {
+                    let before = q.best;
+                    let candidate = RevPoint {
                         lat_e7: *at(v.lat, t)?,
                         lon_e7: *at(v.lon, t)?,
                         level_and_flags: 3 | (f << 2),
                         ref_id: t as u32,
                         ..Default::default()
-                    })
+                    };
+                    q.consider(candidate);
+                    if let Some(old) = before {
+                        if old.lat_e7 == candidate.lat_e7 && old.lon_e7 == candidate.lon_e7 {
+                            coincident = true
+                        } else if q.best.is_some_and(|v| v.ref_id == candidate.ref_id) {
+                            coincident = false
+                        }
+                    }
                 }
+            }
+            if coincident {
+                *w |= W::COINCIDENT_POINTS_EXIST
             }
         }
         let mut a = ReverseMatch {
@@ -302,7 +326,11 @@ impl Dict<'_> {
                 let k = *at(v.rk, id as usize)?;
                 a.rsdt_num = Some(k >> 12);
                 a.rsdt_sub = Some((k & 4095) as u16).filter(|&x| x != 0);
-                id = owner(v.addresses, id)? as u32;
+                id = owner_in(
+                    v.addresses,
+                    id,
+                    *at(v.blocks, towns.start)? as usize..*at(v.blocks, towns.end)? as usize,
+                )? as u32;
                 MatchLevel::Rsdt
             }
             _ => return Err(InvalidIndex),
@@ -311,7 +339,7 @@ impl Dict<'_> {
             let k = *at(v.bk, id as usize)?;
             a.block_num = Some((k >> 16) as u32);
             a.block_sub = Some(k as u16).filter(|&x| x != 0);
-            id = owner(v.blocks, id)? as u32
+            id = owner_in(v.blocks, id, towns.clone())? as u32
         }
         if !towns.contains(&(id as usize)) {
             return Err(InvalidIndex);

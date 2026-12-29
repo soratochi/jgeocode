@@ -44,7 +44,7 @@ fn output(r: &GeocodeResult) -> Value {
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
-    let cmd = args.next().ok_or(HELP)?;
+    let cmd = args.next().ok_or("コマンドを指定してください")?;
     let mut rest: Vec<_> = args.collect();
     let commands = [
         "bench",
@@ -54,97 +54,79 @@ fn run() -> Result<()> {
         "verify",
         "reverse",
     ];
-    if commands.contains(&cmd.as_str()) && rest.len() == 1 || !commands.contains(&cmd.as_str()) {
-        let flag = if commands.contains(&cmd.as_str()) {
-            &rest[0]
-        } else {
-            &cmd
-        };
-        match flag.as_str() {
-            "-h" | "--help" | "help" => {
-                println!("{HELP}");
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("jgeocode {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            _ => {}
-        }
+    if matches!(cmd.as_str(), "help" | "--help" | "-h")
+        || commands.contains(&cmd.as_str())
+            && (rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) || rest == ["help"])
+    {
+        println!("{HELP}");
+        return Ok(());
     }
+    if matches!(cmd.as_str(), "--version" | "-V") || rest == ["--version"] || rest == ["-V"] {
+        println!("jgeocode {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let expected = match cmd.as_str() {
+        "bench" | "build" | "forward" => 2,
+        "reverse" => 3,
+        "verify" | "attribution" => 1,
+        _ => return Err(format!("unknown command {cmd}").into()),
+    };
     let mut verify = cmd == "verify";
     let mut as_json = false;
     let mut options = ReverseOptions::default();
     let mut lite = false;
     let mut reverse = false;
-    if matches!(cmd.as_str(), "reverse" | "bench" | "build") {
-        let mut args = std::mem::take(&mut rest).into_iter();
-        while let Some(arg) = args.next() {
-            match (cmd.as_str(), arg.as_str()) {
-                ("build", "--profile") => {
-                    lite = match args.next().as_deref() {
-                        Some("lite") => true,
-                        Some("standard") => false,
-                        _ => return Err(HELP.into()),
-                    }
+    let mut args = std::mem::take(&mut rest).into_iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
+        let mut value = || {
+            inline
+                .map(str::to_owned)
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match (cmd.as_str(), flag) {
+            ("build", "--profile") => {
+                lite = match value()?.as_str() {
+                    "lite" => true,
+                    "standard" => false,
+                    v => return Err(format!("invalid --profile {v}").into()),
                 }
-                ("bench", "--mode") => {
-                    reverse = match args.next().as_deref() {
-                        Some("reverse") => true,
-                        Some("forward") => false,
-                        _ => return Err(HELP.into()),
-                    }
+            }
+            ("bench", "--mode") => {
+                reverse = match value()?.as_str() {
+                    "reverse" => true,
+                    "forward" => false,
+                    v => return Err(format!("invalid --mode {v}").into()),
                 }
-                ("reverse", "--strict-radius") => options.allow_municipality_only = false,
-                ("reverse", "--no-coastal-margin") => options.allow_coastal_margin = false,
-                ("reverse", "--max-distance-m") => {
-                    options.max_distance_m = args.next().ok_or(HELP)?.parse()?
-                }
-                ("reverse", "--verify") => verify = true,
-                ("reverse", "--json") => as_json = true,
-                _ => rest.push(arg),
             }
-        }
-    }
-    if matches!(cmd.as_str(), "bench" | "forward" | "attribution") {
-        while let Some(flag) = rest.first() {
-            match flag.as_str() {
-                "--verify" => verify = true,
-                "--json" if cmd == "forward" || cmd == "bench" => as_json = true,
-                _ => break,
+            ("reverse", "--max-distance-m") => {
+                options.max_distance_m = value()?.parse().map_err(|_| "invalid --max-distance-m")?
             }
-            rest.remove(0);
-        }
-    }
-    if cmd == "bench" {
-        while let Some(flag) = rest.last() {
-            match flag.as_str() {
-                "--json" => as_json = true,
-                "--verify" => verify = true,
-                _ => break,
+            ("reverse", "--no-coastal-margin") if inline.is_none() => {
+                options.allow_coastal_margin = false
             }
-            rest.pop();
-        }
-    }
-    let expected = match cmd.as_str() {
-        "bench" if rest.len() == 1 => 1,
-        "bench" | "build" | "forward" => 2,
-        "reverse" => 3,
-        "verify" | "attribution" => 1,
-        _ => return Err(HELP.into()),
-    };
-    while rest.len() > expected {
-        match rest.last().map(String::as_str) {
-            Some("--verify") if matches!(cmd.as_str(), "bench" | "forward" | "attribution") => {
+            ("reverse", "--strict-radius") if inline.is_none() => {
+                options.allow_municipality_only = false
+            }
+            ("reverse" | "forward" | "bench", "--json") if inline.is_none() => as_json = true,
+            ("reverse" | "forward" | "bench" | "attribution", "--verify") if inline.is_none() => {
                 verify = true
             }
-            Some("--json") if cmd == "forward" || cmd == "bench" => as_json = true,
-            _ => return Err(HELP.into()),
+            (_, "--") => {
+                rest.extend(args);
+                break;
+            }
+            _ if arg.starts_with('-') && arg.parse::<f64>().is_err() => {
+                return Err(format!("unknown option {arg}").into());
+            }
+            _ => rest.push(arg),
         }
-        rest.pop();
     }
-    if rest.len() != expected {
-        return Err(HELP.into());
+    if rest.len() != expected && !(cmd == "bench" && rest.len() == 1) {
+        return Err(format!("{cmd}: invalid argument count {}", rest.len()).into());
     }
     let path = Path::new(&rest[0]);
     if cmd == "build" {
@@ -155,10 +137,20 @@ fn run() -> Result<()> {
         if !path.join("source.json").is_file() {
             return Err("入力ディレクトリに source.json がありません".into());
         }
+        if let Some(parent) = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
+        {
+            return Err(format!(
+                "出力先 {} の親ディレクトリ {} が存在しません",
+                out.display(),
+                parent.display()
+            )
+            .into());
+        }
         let mut result = jgeocode_builder::build_profile(path, lite, None)?;
         Dict::open_verified(&result.bytes)?;
-        result.audit["smoke"] =
-            json!({"verified":true,"forward":null,"ambiguous":null,"reverse":null,"sea":null});
+        result.audit["smoke"] = json!({"verified":true});
         if result.audit["source"].get("files").is_some() {
             use std::io::Write;
             let mut log = std::io::BufWriter::new(fs::File::create(
@@ -210,7 +202,7 @@ fn run() -> Result<()> {
             if as_json {
                 let mut v = match r.status {
                     ReverseStatus::Resolved(a) => {
-                        json!({"status":"Resolved","pref_code":a.pref_code,"lg_code":format!("{:06}",a.lg_code),"muni_idx":a.muni_idx,"match_level":format!("{:?}",a.match_level),"town_idx":a.town_idx,"machiaza_id":a.machiaza_id.map(|i|i.to_string()),"block_num":a.block_num,"block_sub":a.block_sub,"rsdt_num":a.rsdt_num,"rsdt_sub":a.rsdt_sub,"distance_m":a.distance_m,"coord_source":format!("{:?}",a.coord_source),"matched_coord":a.matched_coord.map(|c|c.to_f64())})
+                        json!({"status":"Resolved","pref_code":a.pref_code,"lg_code":format!("{:06}",a.lg_code),"muni_idx":a.muni_idx,"match_level":format!("{:?}",a.match_level),"town_idx":a.town_idx,"machiaza_id":a.machiaza_id.map(|i|i.to_string()),"block_num":a.block_num,"block_sub":a.block_sub,"rsdt_num":a.rsdt_num,"rsdt_sub":a.rsdt_sub,"distance_m":a.distance_m,"coord_source":format!("{:?}",a.coord_source),"matched_coord":a.matched_coord.map(|c|json!({"lat_e7":c.lat_e7,"lon_e7":c.lon_e7}))})
                     }
                     ReverseStatus::OutOfRadius {
                         pref_code,
