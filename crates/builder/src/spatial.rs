@@ -6,6 +6,22 @@ use geo::{
 use geo::{Intersects, Simplify};
 type Shape = MultiPolygon<f64>;
 
+// Thousands of islands may share one code. Avoid overlaying an ever-growing
+// coastline for each island. Keep the reduction order deterministic.
+fn dissolve(mut parts: Vec<Shape>) -> Shape {
+    while parts.len() > 1 {
+        let mut iter = parts.into_iter();
+        parts = Vec::with_capacity(iter.len().div_ceil(2));
+        while let Some(a) = iter.next() {
+            parts.push(match iter.next() {
+                Some(b) => a.union(&b),
+                None => a,
+            });
+        }
+    }
+    parts.pop().unwrap_or_else(|| MultiPolygon(vec![]))
+}
+
 #[test]
 fn opposite_clips_share_endpoints() {
     let a = vec![(-900, -30), (42123, 11232), (13043, 35512)];
@@ -166,7 +182,7 @@ impl Land {
             return Ok(None);
         }
         let data: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let mut areas = BTreeMap::<u32, Shape>::new();
+        let mut parts = BTreeMap::<u32, Vec<Shape>>::new();
         for feature in data["features"]
             .as_array()
             .ok_or("GeoJSON FeatureCollection")?
@@ -207,10 +223,14 @@ impl Land {
             for p in polys {
                 // Even-odd overlay nodes self-intersections before dissolving features.
                 let shape = MultiPolygon(vec![polygon(p)?]).union(&MultiPolygon(vec![]));
-                let area = areas.entry(code).or_insert_with(|| MultiPolygon(vec![]));
-                *area = area.union(&shape);
+                parts.entry(code).or_default().push(shape);
             }
         }
+        drop(data);
+        let areas = parts
+            .into_iter()
+            .map(|(code, group)| (code, dissolve(group)))
+            .collect();
         let radius = match source.get("coastal_margin_m") {
             Some(r) => r
                 .as_f64()
@@ -238,17 +258,23 @@ impl Land {
             .flat_map(|g| g.iter())
             .filter_map(|p| Some((p.bounding_rect()?, p)))
             .collect();
+        let mut boxes = Vec::new();
         for (&code, land) in &self.areas {
+            let bounds = land.bounding_rect();
             // BTreeMap order fixes the first matching land owner independently of input order.
-            for (_, other, _) in &layers {
-                if land.intersects(*other) && !land.intersection(*other).0.is_empty() {
+            for ((_, other, _), prev) in layers.iter().zip(&boxes) {
+                if bounds.zip(*prev).is_some_and(|(a, b)| a.intersects(&b))
+                    && !land.intersection(*other).0.is_empty()
+                {
                     self.overlaps += 1
                 }
             }
+            boxes.push(bounds);
             layers.push((code, land, MultiPolygon(vec![])));
         }
         for (m, p, margin) in &mut layers {
             if self.radius > 0. && *m != 0 {
+                let mut parts = Vec::new();
                 for poly in p.into_iter() {
                     let Some(b) = poly.bounding_rect() else {
                         continue;
@@ -280,8 +306,11 @@ impl Land {
                             sea = sea.difference(*land)
                         }
                     }
-                    *margin = margin.union(&sea)
+                    if !sea.0.is_empty() {
+                        parts.push(sea);
+                    }
                 }
+                *margin = dissolve(parts);
             }
         }
         let bounds: Vec<_> = layers.iter().map(|(_, _, g)| g.bounding_rect()).collect();

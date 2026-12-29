@@ -20,6 +20,8 @@ pub trait SpatialValidator {
 }
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
+    ambiguous_position_ids: u64,
+    dual_system_towns: u64,
     merged_same_coord: u64,
     merged_different_coord: u64,
     merged_missing_coord: u64,
@@ -227,6 +229,8 @@ impl Drop for Scratch {
     }
 }
 pub(super) struct Input<'a> {
+    omit_ambiguous_positions: bool,
+    prefer_residential: bool,
     sources: Vec<Source>,
     cities: BTreeMap<u32, (Origin, City)>,
     tmp: Scratch,
@@ -402,6 +406,16 @@ impl<'a> Input<'a> {
         };
 
         let mut this = Self {
+            prefer_residential: source
+                .get("prefer_residential")
+                .map(|v| v.as_bool().ok_or("invalid prefer_residential"))
+                .transpose()?
+                .unwrap_or(false),
+            omit_ambiguous_positions: source
+                .get("omit_ambiguous_positions")
+                .map(|v| v.as_bool().ok_or("invalid omit_ambiguous_positions"))
+                .transpose()?
+                .unwrap_or(false),
             sources,
             cities: BTreeMap::new(),
             tmp: Scratch::create()?,
@@ -451,7 +465,15 @@ impl<'a> Input<'a> {
             let index: BTreeMap<_, _> = h
                 .iter()
                 .enumerate()
-                .map(|(i, k)| (k.trim_start_matches('\u{feff}'), i))
+                .map(|(i, k)| {
+                    // ISJ 24.0a omits 町. Canonicalize before checking duplicates
+                    // so two competing columns cannot silently shadow each other.
+                    let k = match (kind, k.trim_start_matches('\u{feff}')) {
+                        ("isj_block", "大字・丁目名") => "大字・町丁目名",
+                        (_, k) => k,
+                    };
+                    (k, i)
+                })
                 .collect();
             if index.len() != h.len() || fields.iter().any(|k| !index.contains_key(k)) {
                 return Err(format!("invalid headers {:?}, expected {fields:?}", src.file).into());
@@ -553,6 +575,8 @@ impl<'a> Input<'a> {
                             this.stats.isj_unmatched += 1;
                             continue;
                         };
+                        // 代表フラグ is a convenience marker, not proof of uniqueness.
+                        // Retain all live rows for the collision check.
                         let name = format!("{}{}", f("大字・町丁目名"), f("小字・通称名"));
                         (strict(&name), Some(n), Some(system(f("住居表示フラグ"))?))
                     };
@@ -648,6 +672,8 @@ impl<'a> Input<'a> {
     }
     fn read(&mut self, lg: u32) -> Result<Table> {
         let mut t = Table::default();
+        let mut ambiguous = BTreeSet::new();
+        let mut dual = BTreeSet::new();
         let path = self.tmp.0.join(lg.to_string());
         if !path.try_exists()? {
             return Ok(t);
@@ -661,7 +687,24 @@ impl<'a> Input<'a> {
                     Entry::Vacant(v) => {
                         v.insert((o, attr));
                     }
-                    Entry::Occupied(v) => {
+                    Entry::Occupied(mut v) => {
+                        // ABR can list both systems under a single town ID. The current
+                        // dictionary has just one system bit. Only project on explicit request.
+                        if self.prefer_residential {
+                            if let (Attr::Town(a, b, c, x), Attr::Town(d, e, f, y)) =
+                                (&v.get().1, &attr)
+                            {
+                                if (a, b, c) == (d, e, f) && x != y {
+                                    if dual.insert(v.key().clone()) {
+                                        self.stats.dual_system_towns += 1;
+                                    }
+                                    if *y {
+                                        v.insert((o, attr));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if v.get().1 != attr {
                             return Err(self.conflict(v.get().0, o));
                         }
@@ -669,10 +712,26 @@ impl<'a> Input<'a> {
                 },
                 Record::Position(id, a, b) => {
                     let p = self.point(lg, o, &a, &b, None)?;
-                    if let Some((prev, q)) = t.positions.insert(id, (o, p)) {
-                        if p != q {
-                            return Err(self.conflict(prev, o));
+                    if ambiguous.contains(&id) {
+                        continue;
+                    }
+                    match t.positions.entry(id) {
+                        Entry::Vacant(e) => {
+                            e.insert((o, p));
                         }
+                        Entry::Occupied(mut e) if e.get().1 != p => {
+                            // Multiple ABR reference points do not establish a unique coordinate.
+                            // Keep the address, never select a representative by input order.
+                            if !self.omit_ambiguous_positions
+                                || !matches!(e.key(), Id::Block(..) | Id::House(..))
+                            {
+                                return Err(self.conflict(e.get().0, o));
+                            }
+                            ambiguous.insert(e.key().clone());
+                            e.get_mut().1 = None;
+                            self.stats.ambiguous_position_ids += 1;
+                        }
+                        _ => {}
                     }
                 }
                 Record::Isj(key, a, b) => {

@@ -669,6 +669,10 @@ pub fn build_profile(
     "missing_coords":missing,
     "abr_missing":missing+supplements,
     "isj_supplements":supplements,
+    "isj_town_supplements":flags.iter().filter(|&&x| x & 14 == 8).count(),
+    "isj_block_supplements":bd.flags.iter().filter(|&&x| x & 14 == 8).count(),
+    "abr_missing_towns":flags.iter().filter(|&&x| matches!(x & 14, 0 | 8)).count(),
+    "abr_missing_blocks":bd.flags.iter().filter(|&&x| matches!(x & 14, 0 | 8)).count(),
     "quarantined":quarantine.len(),
     "polygon_checked":polygon,
     "multi_muni_keys":multi,
@@ -750,6 +754,16 @@ pub fn build_profile(
         section_count: sections.len() as u16,
         profile_flags,
         abr_snapshot_yyyymmdd: snapshot,
+        isj_fiscal_year: source
+            .get("isj_fiscal_year")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default(),
+        poly_fiscal_year: source
+            .get("poly_fiscal_year")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default(),
         ..FileHeader::zeroed()
     };
     for (i, (kind, v)) in sections.into_iter().enumerate() {
