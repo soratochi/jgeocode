@@ -148,18 +148,102 @@ fn suffixes() {
         GeocodeStatus::Unresolved(_)
     ))
 }
+fn check_raw_parts(input: &str, a: ResolvedAddress) {
+    let end = a.matched_raw.len();
+    let start = input.len() - a.residual.len();
+    assert_eq!(input.get(..end), Some(a.matched_raw));
+    assert_eq!(input.get(start..), Some(a.residual));
+    let gap = input.get(end..start).expect("ordered UTF-8 boundaries");
+    // A skipped space also owns any following Stage A removals in the raw map.
+    assert!(
+        gap.chars().all(|c| {
+            matches!(c, ' ' | '　' | '\t' | '-' | 'の' | 'ノ')
+                || jgeocode_format::comparison_char(c, false).is_none()
+        }),
+        "unexpected gap {gap:?}"
+    );
+}
+
+fn check_unicode(d: &Dict, s: &str, pad: usize) {
+    for input in [
+        s.to_owned(),
+        format!("新宿区西新宿2-8-1 {s}"),
+        format!("{}新宿区西新宿2-8-1{s}", " ".repeat(pad)),
+        format!("新宿区西{s}新宿2-8-1"),
+    ] {
+        match d.try_forward(&input).unwrap().status {
+            GeocodeStatus::Resolved(a) => check_raw_parts(&input, a),
+            GeocodeStatus::Ambiguous(a) => {
+                for c in a.candidates {
+                    check_raw_parts(&input, c.resolved);
+                }
+            }
+            GeocodeStatus::Unresolved(_) => {}
+        }
+    }
+}
+
+#[test]
+fn unicode_vs16() {
+    let bytes = mini();
+    let d = Dict::open_verified(&bytes).unwrap();
+    check_unicode(&d, "\u{fe0f}", 470);
+    let input = "新宿区西新宿2-8-1 \u{fe0f}";
+    let r = d.try_forward(input).unwrap();
+    let GeocodeStatus::Resolved(a) = r.status else {
+        panic!()
+    };
+    assert_eq!(a.match_level, MatchLevel::Rsdt);
+    assert_eq!(a.matched_raw, "新宿区西新宿2-8-1");
+    assert_eq!(a.residual, "");
+    assert!(r.warnings.contains(WarningFlags::INVISIBLE_CHAR_STRIPPED));
+}
+
+#[test]
+fn unicode_scan_boundary() {
+    let bytes = mini();
+    let d = Dict::open_verified(&bytes).unwrap();
+    let addr = "新宿区西新宿2-8-1";
+    for code in (0xfe00..=0xfe0f)
+        .chain(0xe0100..=0xe01ef)
+        .chain([0x200b, 0x200c, 0x200d, 0x5bb6, 0x1f3e0])
+    {
+        let c = char::from_u32(code).unwrap();
+        // Cover both sides of the limit and every possible split inside c.
+        for start in (511 - c.len_utf8())..=512 {
+            let prefix = format!("{}{addr}", " ".repeat(start - addr.len() - 1));
+            let input = format!("{prefix} {c}末");
+            let r = d.try_forward(&input).unwrap();
+            let GeocodeStatus::Resolved(a) = r.status else {
+                panic!("{code:x} at {start}")
+            };
+            let stripped = matches!(code, 0xfe0f | 0x200b..=0x200d) && start + c.len_utf8() <= 512;
+            let offset = if stripped {
+                start + c.len_utf8()
+            } else {
+                start
+            };
+            assert_eq!(a.match_level, MatchLevel::Rsdt);
+            assert_eq!(a.matched_raw, prefix);
+            assert_eq!(
+                a.residual,
+                input.get(offset..).unwrap(),
+                "{code:x} at {start}"
+            );
+            assert_eq!(
+                r.warnings.contains(WarningFlags::INVISIBLE_CHAR_STRIPPED),
+                stripped
+            );
+            check_raw_parts(&input, a);
+        }
+    }
+}
+
 #[test]
 fn unicode() {
     let bytes = mini();
     let d = Dict::open_verified(&bytes).unwrap();
-    proptest!(|(s in any::<String>(),pad in 470usize..520)|{
-    for input in [s.clone(),format!("新宿区西新宿2-8-1 {s}"),format!("{}新宿区西新宿2-8-1{s}"," ".repeat(pad)),format!("新宿区西{s}新宿2-8-1")]{
-    let check=|a:ResolvedAddress|{
-    let end=a.matched_raw.len();let start=input.len()-a.residual.len();
-    assert_eq!(input.get(..end),Some(a.matched_raw));assert_eq!(input.get(start..),Some(a.residual));
-    assert!(input.get(end..start).unwrap().chars().all(|c|c.is_whitespace()||c.is_control()||"-のノ\u{200b}\u{feff}".contains(c)));
-    };
-    match d.try_forward(&input).unwrap().status{GeocodeStatus::Resolved(a)=>check(a),GeocodeStatus::Ambiguous(a)=>for c in a.candidates{check(c.resolved)},_=>{}}
-    }
+    proptest!(|(s in any::<String>(), pad in 470usize..520)| {
+        check_unicode(&d, &s, pad);
     });
 }
