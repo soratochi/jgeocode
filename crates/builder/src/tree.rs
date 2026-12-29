@@ -1,11 +1,12 @@
 use super::*;
-#[derive(Default)]
+use stream::{Column, Section};
 pub struct Tree {
     pub offsets: Vec<u32>,
     pub duplicates: usize,
     index: Vec<RevMuniIndex>,
     nodes: Vec<FlatRTreeNode>,
-    points: Vec<RevPoint>,
+    points: Column,
+    packed_nodes: Column,
 }
 fn hilbert(p: &RevPoint) -> u64 {
     let (mut x, mut y) = (p.lon_e7 as u64, p.lat_e7 as u64);
@@ -24,8 +25,23 @@ fn hilbert(p: &RevPoint) -> u64 {
     h
 }
 impl Tree {
-    pub fn section(&self) -> Result<Vec<u8>> {
-        compound(&[col(&self.index), col(&self.nodes), col(&self.points)])
+    pub fn new(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            offsets: vec![],
+            duplicates: 0,
+            index: vec![],
+            nodes: vec![],
+            points: Column::new(dir, "points")?,
+            packed_nodes: Column::new(dir, "nodes")?,
+        })
+    }
+    pub fn section(self, dir: &Path) -> Result<Section> {
+        let mut index = Column::new(dir, "index")?;
+        index.append(&self.index)?;
+        Section::grouped(
+            SectionKind::RevPoints,
+            vec![index, self.packed_nodes, self.points],
+        )
     }
     pub fn pack(&mut self, mut points: Vec<RevPoint>) -> Result<()> {
         if self.offsets.is_empty() {
@@ -43,11 +59,11 @@ impl Tree {
         });
         let mut idx = RevMuniIndex {
             root_node: u32::MAX,
-            point_offset: self.points.len().try_into()?,
+            point_offset: self.points.count.try_into()?,
             point_count: points.len().try_into()?,
             ..Default::default()
         };
-        let mut start = self.points.len();
+        let mut start = self.points.count;
         let mut level: Vec<_> = points
             .iter()
             .map(|p| (p.lat_e7, p.lon_e7, p.lat_e7, p.lon_e7))
@@ -57,7 +73,7 @@ impl Tree {
             if idx.tree_height as usize > MAX_RTREE_HEIGHT {
                 return Err("tree too tall".into());
             }
-            let base = self.nodes.len();
+            let base = self.packed_nodes.count + self.nodes.len();
             let mut next = vec![];
             for chunk in level.chunks(16) {
                 let (a, b, c, d) = chunk
@@ -85,8 +101,9 @@ impl Tree {
             start = base;
             level = next
         }
-        self.points.extend(points);
-        self.offsets.push(self.points.len().try_into()?);
+        self.points.append(&points)?;
+        self.packed_nodes.append(&std::mem::take(&mut self.nodes))?;
+        self.offsets.push(self.points.count.try_into()?);
         self.index.push(idx);
         Ok(())
     }

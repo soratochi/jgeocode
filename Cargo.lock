@@ -315,6 +315,7 @@ name = "jgeocode-builder"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "crc32fast",
  "csv",
  "encoding_rs",
  "encoding_rs_io",
@@ -325,6 +326,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -333,6 +335,7 @@ version = "0.1.0"
 dependencies = [
  "jgeocode-builder",
  "jgeocode-core",
+ "memmap2",
  "serde_json",
 ]
 

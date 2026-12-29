@@ -190,9 +190,9 @@ struct Table {
     positions: BTreeMap<Id, (Origin, Option<Point>)>,
     isj: BTreeMap<IsjKey, Vec<IsjCandidate>>,
 }
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub PathBuf);
 impl Scratch {
-    fn create() -> Result<Self> {
+    pub(super) fn create() -> Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
@@ -239,6 +239,7 @@ pub(super) struct Input<'a> {
     tmp: Scratch,
     pub stats: Stats,
     pub quarantine: Vec<Value>,
+    pub(super) grid: Option<spatial::Lookup>,
     pub(super) validator: Option<&'a dyn SpatialValidator>,
     margin: f64,
 }
@@ -255,12 +256,18 @@ fn stripped(s: &str) -> &str {
         .unwrap_or(s)
 }
 fn abr_key(stem: &str, c: &str, k: &str) -> String {
+    if c.is_empty() && k.is_empty() && matches!(stem, "大字" | "字") {
+        return stem.to_owned();
+    }
     let c = key_of(c);
     let suffix = chome(&c).map_or(c, |n| format!("{n}丁目"));
     format!("{}{}{}", stripped(&key_of(stem)), suffix, key_of(k))
 }
 fn strict(s: &str) -> String {
     let normalized = key_of(s);
+    if matches!(normalized.as_str(), "大字" | "字") {
+        return normalized;
+    }
     let k = stripped(&normalized);
     if let Some(prefix) = k.strip_suffix("丁目") {
         let stem = prefix.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -429,6 +436,7 @@ impl<'a> Input<'a> {
             tmp: Scratch::create()?,
             stats: Stats::default(),
             quarantine: vec![],
+            grid: None,
             validator,
             margin,
         };
@@ -667,7 +675,11 @@ impl<'a> Input<'a> {
         }) {
             "town_distance"
         } else if self.sources[o.file].kind.starts_with("isj_")
-            && self.validator.is_some_and(|v| !v.contains(lg, y, x))
+            && match (&self.validator, &mut self.grid) {
+                (Some(v), _) => !v.contains(lg, y, x),
+                (_, Some(g)) => !g.contains(lg, y, x)?,
+                _ => false,
+            }
         {
             "polygon"
         } else {

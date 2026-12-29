@@ -26,3 +26,41 @@ fn cli_smoke() {
     }
     fs::remove_dir(dir).unwrap()
 }
+
+#[test]
+fn streaming_is_deterministic_and_cleans_up() {
+    let dir = std::env::temp_dir().join(format!("jgeocode-stream-{}", std::process::id()));
+    let scratch = dir.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let out = dir.join("out.jagc");
+    let run = |source: &str, n: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_jgeocode"))
+            .env("TMPDIR", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
+            .env("RAYON_NUM_THREADS", n)
+            .args(["build", source])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        assert!(
+            !fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|s| s == "part"))
+        );
+        output.status.success()
+    };
+    let source = "../../eval/fixtures/reverse_dict";
+    assert!(run(source, "1"));
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(bytes, jgeocode_builder::build(source).unwrap().bytes);
+    assert!(run(source, "3"));
+    assert_eq!(bytes, fs::read(&out).unwrap());
+    fs::write(dir.join("source.json"), "{}").unwrap();
+    assert!(!run(dir.to_str().unwrap(), "1"));
+    assert_eq!(bytes, fs::read(&out).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
