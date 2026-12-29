@@ -136,6 +136,9 @@ pub enum SectionKind {
     RevPoints,
     ZstdDict,
     ChunkIndex,
+    /// Optional v1 Lite CSR: u32 offsets and latitude-ordered local row IDs.
+    /// IDs are u16 unless any municipality has more than 65536 town rows.
+    TownLatIndex,
 }
 bitflags::bitflags! {
 #[derive(Debug,Clone,Copy)]
@@ -207,6 +210,20 @@ pub fn seal(data: &mut [u8], mut header: FileHeader) -> Result<(), HeaderError> 
 }
 
 pub fn inspect(data: &[u8], verified: bool) -> Result<(FileHeader, &[SectionEntry]), HeaderError> {
+    let (h, dir) = inspect_prefix(data, data.len() as u64, verified)?;
+    if verified && xxhash_rust::xxh3::xxh3_64(&data[64..]) != h.content_xxh3_64 {
+        return Err(ContentHashMismatch);
+    }
+    Ok((h, dir))
+}
+
+/// Inspect an aligned header + directory without mapping the payload.
+/// The streaming caller must independently verify the content hash.
+pub fn inspect_prefix(
+    data: &[u8],
+    file_size: u64,
+    verified: bool,
+) -> Result<(FileHeader, &[SectionEntry]), HeaderError> {
     let h: FileHeader = bytemuck::pod_read_unaligned(data.get(..64).ok_or(Bounds)?);
     if h.magic != MAGIC {
         return Err(InvalidMagic);
@@ -214,16 +231,16 @@ pub fn inspect(data: &[u8], verified: bool) -> Result<(FileHeader, &[SectionEntr
     if crc32fast::hash(&data[..60]) != h.header_crc32 {
         return Err(CrcMismatch);
     }
-    if h.total_file_size != data.len() as u64 {
+    if h.total_file_size != file_size {
         return Err(Bounds);
     }
     if h.format_major != 1 {
         return Err(Unsupported);
     }
-    if verified && xxhash_rust::xxh3::xxh3_64(&data[64..]) != h.content_xxh3_64 {
-        return Err(ContentHashMismatch);
-    }
     let end = 64 + usize::from(h.section_count) * 32;
+    if end as u64 > file_size {
+        return Err(Bounds);
+    }
     let dir: &[SectionEntry] =
         bytemuck::try_cast_slice(data.get(64..end).ok_or(Bounds)?).map_err(|_| Alignment)?;
     let mut last = end as u64;
@@ -454,5 +471,6 @@ impl ProfileFlags {
                 .into_iter()
                 .all(|k| present(k) == rev)
             && (!present(RevPoints) || rev && block)
+            && (!present(TownLatIndex) || rev && !block && !present(RevPoints))
     }
 }

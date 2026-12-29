@@ -72,6 +72,29 @@ impl Search {
             self.best = Some(p)
         }
     }
+    fn town(&mut self, v: &View<'_>, t: usize, coincident: &mut bool) -> R<()> {
+        let f = *at(v.flags, t)? & 14;
+        if f == 0 {
+            return Ok(());
+        }
+        let before = self.best;
+        let candidate = RevPoint {
+            lat_e7: *at(v.lat, t)?,
+            lon_e7: *at(v.lon, t)?,
+            level_and_flags: 3 | (f << 2),
+            ref_id: t as u32,
+            ..Default::default()
+        };
+        self.consider(candidate);
+        if let Some(old) = before {
+            if old.lat_e7 == candidate.lat_e7 && old.lon_e7 == candidate.lon_e7 {
+                *coincident = true
+            } else if self.best.is_some_and(|p| p.ref_id == candidate.ref_id) {
+                *coincident = false
+            }
+        }
+        Ok(())
+    }
     fn tree(&mut self, s: &Spatial<'_>, idx: &RevMuniIndex) -> R<()> {
         if idx.tree_height as usize > MAX_RTREE_HEIGHT {
             return Err(InvalidIndex);
@@ -253,25 +276,39 @@ impl Dict<'_> {
         } else {
             *w |= W::LITE_PROFILE_TOWN_ONLY;
             let mut coincident = false;
-            for t in towns.clone() {
-                let f = *at(v.flags, t)? & 14;
-                if f != 0 {
-                    let before = q.best;
-                    let candidate = RevPoint {
-                        lat_e7: *at(v.lat, t)?,
-                        lon_e7: *at(v.lon, t)?,
-                        level_and_flags: 3 | (f << 2),
-                        ref_id: t as u32,
-                        ..Default::default()
-                    };
-                    q.consider(candidate);
-                    if let Some(old) = before {
-                        if old.lat_e7 == candidate.lat_e7 && old.lon_e7 == candidate.lon_e7 {
-                            coincident = true
-                        } else if q.best.is_some_and(|v| v.ref_id == candidate.ref_id) {
-                            coincident = false
-                        }
+            if let Some(idx) = &s.latitude {
+                let band = range(idx.offsets, m).ok_or(Bounds)?;
+                let row = |i| idx.town(towns.start, i);
+                let mut left = band.start;
+                let mut right = band.end;
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    if *at(v.lat, row(mid)?)? < q.y {
+                        left = mid + 1
+                    } else {
+                        right = mid
                     }
+                }
+                // Each half is ordered by absolute latitude difference. Use
+                // the exact squared term from distance(), including ties.
+                for mut side in [band.start..left, left..band.end] {
+                    let descending = side.end == left;
+                    while let Some(i) = if descending {
+                        side.next_back()
+                    } else {
+                        side.next()
+                    } {
+                        let t = row(i)?;
+                        let dy = (*at(v.lat, t)? as f64 - q.y as f64) * q.ky;
+                        if dy * dy > q.limit {
+                            break;
+                        }
+                        q.town(v, t, &mut coincident)?;
+                    }
+                }
+            } else {
+                for t in towns.clone() {
+                    q.town(v, t, &mut coincident)?;
                 }
             }
             if coincident {

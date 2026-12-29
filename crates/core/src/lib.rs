@@ -20,7 +20,7 @@ enum Storage<'a> {
 }
 struct Indexed<'a> {
     storage: Storage<'a>,
-    sections: [Option<SectionEntry>; ChunkIndex as usize + 1],
+    sections: [Option<SectionEntry>; TownLatIndex as usize + 1],
 }
 type Parsed<'a> = Result<View<'a>, HeaderError>;
 // Keep backing storage stable and drop the borrowed view first.
@@ -57,10 +57,12 @@ impl<'a> Dict<'a> {
     }
     fn prepare(storage: Storage<'a>, verified: bool) -> Result<Self, HeaderError> {
         let (header, dir) = inspect(storage.bytes(), verified)?;
-        let mut sections = [None; ChunkIndex as usize + 1];
+        let mut sections = [None; TownLatIndex as usize + 1];
         for entry in dir {
             if let Some(slot) = sections.get_mut(entry.section_id as usize) {
-                *slot = Some(*entry)
+                if slot.replace(*entry).is_some() {
+                    return Err(InvalidIndex);
+                }
             }
         }
         let present = |k: SectionKind| sections.get(k as usize).is_some_and(Option::is_some);
@@ -70,6 +72,12 @@ impl<'a> Dict<'a> {
         }
         let cached = Cached::new(Indexed { storage, sections }, |owner| owner.view());
         let dict = Self { cached, header };
+        if flags.contains(ProfileFlags::HAS_REV)
+            && dict.cached.borrow_owner().optional(TownLatIndex)?.is_some()
+        {
+            let v = dict.view()?;
+            v.spatial.as_ref().ok_or(Bounds)?.check_latitude(v)?;
+        }
         if verified {
             dict.verify_columns()?;
             let view = dict.view()?;

@@ -121,6 +121,10 @@ fn zero_alloc() {
                     .bytes;
             let dict = Dict::open_verified(&bytes).unwrap();
             if lite {
+                assert!(
+                    dict.section(jgeocode_format::SectionKind::TownLatIndex)
+                        .is_ok()
+                );
                 COUNT.store(0, Relaxed);
                 for _ in 0..1000 {
                     assert!(

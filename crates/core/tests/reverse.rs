@@ -276,7 +276,32 @@ fn lite_layout_and_coincident_towns() {
     for k in [BlockSoA, RsdtSoA, CoordOverflow, RevPoints] {
         assert!(!entries.iter().any(|e| e.section_id == k as u16));
     }
+    let idx = entries
+        .iter()
+        .position(|e| e.section_id == TownLatIndex as u16)
+        .unwrap();
+    let off = entries[idx].offset as usize;
+    let pos = off + u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+    let mut wrong = bytes.clone();
+    wrong.swap(pos, pos + 2);
+    seal(&mut wrong, h).unwrap();
+    assert!(Dict::open(&wrong).is_err() && Dict::open_verified(&wrong).is_err());
+    let mut old = bytes.clone();
+    old[64 + 32 * idx..66 + 32 * idx].copy_from_slice(&500u16.to_le_bytes());
+    seal(&mut old, h).unwrap();
+    let linear = Dict::open_verified(&old).unwrap();
     let d = Dict::open_verified(&bytes).unwrap();
+    for y in [35.6894, 35.6895, 35.6896] {
+        for r in [0., 500., 5000., f32::INFINITY] {
+            let o = ReverseOptions {
+                max_distance_m: r,
+                ..Default::default()
+            };
+            let a = d.try_reverse(y, 139.6917, o).unwrap();
+            let b = linear.try_reverse(y, 139.6917, o).unwrap();
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
+    }
     let r = d
         .try_reverse(35.6895, 139.6917, Default::default())
         .unwrap();

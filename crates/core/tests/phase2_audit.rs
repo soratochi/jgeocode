@@ -201,7 +201,13 @@ fn structured_chome_and_aliases() {
     f.file(
         "mt_rsdtdsp_blk",
         "lg_code,machiaza_id,blk_id,blk_num
-131016,0000003,B,1",
+131016,0000003,B,1
+131016,0000002,C,1",
+    );
+    f.file(
+        "mt_rsdtdsp_blk_pos",
+        "lg_code,machiaza_id,blk_id,rep_lat,rep_lon
+131016,0000002,C,35.67,139.67",
     );
     f.file(
         "isj_town",
@@ -248,6 +254,18 @@ fn supplement_only_after_match() {
         "mt_town_pos",
         "lg_code,machiaza_id,rep_lat,rep_lon
 131016,0000001,35.67,139.7001",
+    );
+    f.file(
+        "mt_rsdtdsp_blk",
+        "lg_code,machiaza_id,blk_id,blk_num
+131016,0000002,B,1
+131016,0000003,C,1",
+    );
+    f.file(
+        "mt_rsdtdsp_blk_pos",
+        "lg_code,machiaza_id,blk_id,rep_lat,rep_lon
+131016,0000002,B,35.67,139.69
+131016,0000003,C,35.67,139.69",
     );
     f.file(
         "isj_town",
@@ -360,4 +378,74 @@ fn channel_sweep() {
         }
     }
     assert!(max < 1000, "{max}");
+}
+
+#[test]
+fn abr_outliers_are_never_anchors() {
+    let mut f = Fixture::new("outside-abr");
+    f.towns(
+        "131016,0000001,甲町,,,1
+131016,0000002,乙町,,,1
+131016,0000003,丙町,,,1",
+    );
+    f.file(
+        "mt_town_pos",
+        "lg_code,machiaza_id,rep_lat,rep_lon
+131016,0000001,35.67,139.67
+131016,0000003,35.67,140.67",
+    );
+    f.file(
+        "mt_rsdtdsp_blk",
+        "lg_code,machiaza_id,blk_id,blk_num
+131016,0000001,A,1
+131016,0000001,B,2
+131016,0000001,C,3
+131016,0000002,D,4",
+    );
+    f.file(
+        "mt_rsdtdsp_blk_pos",
+        "lg_code,machiaza_id,blk_id,rep_lat,rep_lon
+131016,0000001,A,35.67,140.67
+131016,0000002,D,35.67,139.7001",
+    );
+    f.file(
+        "isj_block",
+        "都道府県名,市区町村名,大字・町丁目名,街区符号・地番,緯度,経度,住居表示フラグ
+東京都,千代田区,甲町,2,35.67,139.671,1
+東京都,千代田区,甲町,3,35.67,139.709,1",
+    );
+    f.file(
+        "isj_town",
+        "市区町村コード,大字町丁目名,緯度,経度
+13101,乙町,35.67,139.67",
+    );
+    let a = f.run(vec![base(), rect("13104", 139.70, 35.66, 0.01)], 25);
+    let path = f.0.join("source.json");
+    let mut spec: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    spec["quarantine_outside_abr_coords"] = json!(true);
+    fs::write(path, spec.to_string()).unwrap();
+    let b = build(&f.0).unwrap();
+    for (build, quarantined) in [(&a, false), (&b, true)] {
+        let st = &build.audit["stats"];
+        assert_eq!(st["abr_outside_muni_town"], 1);
+        assert_eq!(st["abr_outside_muni_block"], 2);
+        assert_eq!(st["isj_supplements_town_rep_only"], 1);
+        assert_eq!(st["quarantine_reasons"]["polygon"], 1);
+        assert_eq!(st["isj_supplements_no_abr_ref"], 1);
+        assert_eq!(
+            build
+                .quarantine
+                .iter()
+                .filter(|r| r["reason"] == "abr_polygon")
+                .count(),
+            if quarantined { 3 } else { 0 }
+        );
+        let d = Dict::open_verified(&build.bytes).unwrap();
+        assert_eq!(
+            hit(&d, "千代田区甲町2").coord_source,
+            CoordSource::IsjSupplement
+        );
+        assert_eq!(hit(&d, "千代田区甲町1").coord.is_none(), quarantined);
+        assert_eq!(hit(&d, "千代田区丙町").coord.is_none(), quarantined);
+    }
 }

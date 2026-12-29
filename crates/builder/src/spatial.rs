@@ -865,34 +865,24 @@ pub(super) struct Lookup {
     codes: Vec<u32>,
     l1: Vec<u32>,
     l2: Vec<u32>,
-    geometry: std::io::BufReader<fs::File>,
-    header: SubHeader,
+    geometry: Vec<u8>,
 }
 impl Lookup {
     pub fn new(dir: &Path, grid: Grid, codes: Vec<u32>) -> Result<Self> {
-        use std::io::Read;
-        let mut geometry = std::io::BufReader::new(fs::File::open(dir.join("BoundaryGeom"))?);
-        let mut header = SubHeader::zeroed();
-        geometry.read_exact(bytemuck::bytes_of_mut(&mut header))?;
+        // Audit every ABR point, including repeated accesses to mixed cells.
+        let geometry = fs::read(dir.join("BoundaryGeom"))?;
         Ok(Self {
             codes,
             l1: grid.l1,
             l2: grid.l2,
             geometry,
-            header,
         })
     }
-    fn read<T: Pod>(&mut self, col: usize, index: u32) -> Result<T> {
-        use std::io::{Read, Seek, SeekFrom};
-        if index >= self.header.counts[col] {
-            return Err("geometry index out of range".into());
-        }
-        let offset = self.header.offsets[col] as u64 + index as u64 * size_of::<T>() as u64;
-        self.geometry.seek(SeekFrom::Start(offset))?;
-        let mut value = T::zeroed();
-        self.geometry
-            .read_exact(bytemuck::bytes_of_mut(&mut value))?;
-        Ok(value)
+    fn read<T: Pod>(&self, col: usize, index: u32) -> Result<T> {
+        column::<T>(&self.geometry, col)?
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| "geometry index out of range".into())
     }
     pub fn contains(&mut self, code: u32, lat: f64, lon: f64) -> Result<bool> {
         let x = (lon * 1e7).round() as i32 - LON_MIN_E7;

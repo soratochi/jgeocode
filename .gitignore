@@ -1,5 +1,6 @@
 /target/
 *.jagc
+*.jagcp
 /data/
 /raw/
 tmp/

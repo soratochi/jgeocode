@@ -215,3 +215,48 @@ fn bounds_and_csr() {
         Err(HeaderError::InvalidCsr)
     ))
 }
+
+#[test]
+fn lite_latitude_index_is_optional_and_validated_even_on_fast_open() {
+    let source = "../../eval/fixtures/reverse_dict";
+    let build = |lite| {
+        jgeocode_builder::build_profile(source, lite, None)
+            .unwrap()
+            .bytes
+    };
+    assert!(
+        Dict::open_verified(&build(false))
+            .unwrap()
+            .section(TownLatIndex)
+            .is_err()
+    );
+    let b = build(true);
+    let (h, dir) = inspect(&b, true).unwrap();
+    let i = dir
+        .iter()
+        .position(|s| s.section_id == TownLatIndex as u16)
+        .unwrap();
+    let off = dir[i].offset as usize;
+    let offsets = column::<u32>(&b[off..], 0).unwrap();
+    let ids = column::<u16>(&b[off..], 1).unwrap();
+    assert_eq!(offsets.last().copied().unwrap() as usize, ids.len());
+    let col1 = off + u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+    for (at, value) in [
+        (off + 4, 65u32),
+        (off + 4, 64),
+        (off + 64, 1),
+        (off + 68, u32::MAX),
+        (col1, u32::MAX),
+    ] {
+        let mut corrupt = b.clone();
+        corrupt[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        seal(&mut corrupt, h).unwrap();
+        assert!(Dict::open(&corrupt).is_err());
+        assert!(Dict::open_verified(&corrupt).is_err());
+    }
+    let mut legacy = b.clone();
+    legacy[64 + i * 32..66 + i * 32].copy_from_slice(&500u16.to_le_bytes());
+    seal(&mut legacy, h).unwrap();
+    let old = Dict::open_verified(&legacy).unwrap();
+    assert!(old.section(TownLatIndex).is_err());
+}

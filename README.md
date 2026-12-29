@@ -110,3 +110,32 @@ cargo test --test zero_alloc -- --test-threads=1
 - 数値をパースできない場合や未知のオプションは終了コード 1。逆引きで解釈可能な範囲外の値（NaN、inf、負距離）は終了コード 0 で `InvalidInput` を返す。`--max-distance-m=500` と末尾の `--help` も使用できる。
 - bench の `status_counts` は入力1巡分。CLI の既定 feature は reverse。逆引きベンチは機能無効時に `FeatureDisabled`、非対応辞書で `Unsupported` を表示し終了コード 1 を返す。
 - source.json の `mask_outside_municipalities: true` は収録外自治体を海岸マージンから差し引き、検索対象から除く。`omit_conflicting_parcel_ids: true` は属性が矛盾する地番 ID を全行除外し、監査 stats の omitted_parcel_ids と omitted_parcel_rows に記録する。両設定とも既定値は false。処理別の経過時間は環境変数 JGEOCODE_TIMINGS=1 で標準エラーに出力する。
+
+## Phase 4b 配布と全国検証
+
+```sh
+jgeocode pack mini.jagc mini.jagcp --level 9 --threads 4 --json
+jgeocode unpack mini.jagcp restored.jagc --threads 4 --verify --json
+```
+
+配布用の JGPK v1 は 4 MiB ごとに独立した Zstd フレームを格納する。圧縮レベルは 3・9（既定）・19、並列度は 1〜8。展開時は宣言サイズと CRC、元の XXH3 と SHA-256 を照合し、成功後に出力を公開する。`--verify` はさらに辞書構造を検査する。信頼できる配布元のハッシュは別途確認すること。CLI のビルドには zstd-sys 用の C コンパイラも必要。core は引き続き Raw の .jagc を直接参照する。
+
+Lite の Raw v1 任意セクション `TownLatIndex`（18）は自治体別の u32 オフセットと、緯度・経度・町字 ID 順の自治体内行番号（通常 u16、町字が 65,536 件を超える自治体があれば u32）を持つ。索引なしの旧 Lite は全走査で読める。既存の境界簡略化・25 m 海岸マージンは維持した。
+
+### 全国47都道府県での測定例
+
+[計測条件と詳細](eval/baselines/perf_baseline.json) は release ビルドの値。サイズは十進 MB。展開速度は SHA-256 照合を含み、追加の辞書構造検証を除く。
+
+|辞書|Raw MB|L9 MB|L19 MB|L19 展開 MB/s|逆引き P99 µs 未整列 / 整列|
+|---|---:|---:|---:|---:|---:|
+|Lite|283.37|146.79|115.54|500.4|1.8 / 1.1|
+|Standard 住居|970.92|410.27|353.20|458.9|5.1 / 3.8|
+|Standard フル|6260.19|1624.17|1438.94|429.6|6.5 / 4.5|
+
+Lite の索引は 401,714 B。51,700 点で未整列 P99 は 26.2 → 1.8 µs。半径 500 m、5 km、無制限の計 155,100 比較で線形走査との差は 0 件。
+
+自治体境界の検証時は市域外の ABR 座標を監査し、ISJ の照合先から外す。原典の座標自体は既定で保持する。`source.json` に `"quarantine_outside_abr_coords": true` を指定すると欠損扱いにして隔離する。フル版の市域外は町字 31、街区 71、地番 228,083、住居 100,291 行。
+
+ISJ 補完ではまず市域外を隔離する。次に同一町字の市域内 ABR 子座標か代表点があれば、そのいずれかから既定 5 km 以内に限る。両方がない場合だけ、市域内の補完候補の緯度・経度別中央値を使う。偶数件は中央 2 値の平均を E7 整数へ切り捨てる。1 件だけの場合はその点自身が中央値となるため、独立した裏付けはない。
+
+フル版での補完は 3,883,614 件。うち代表点のみ 2,391,523 件、ABR 基準なし 236,938 件をそれぞれ `isj_supplements_town_rep_only`、`isj_supplements_no_abr_ref` に分離した。隔離は初回の 239,163 件から 2,225 件となった。中央値からの距離超過は `isj_median_distance` と記録する。
