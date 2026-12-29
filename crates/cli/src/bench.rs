@@ -39,6 +39,7 @@ pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool, reverse: bool) ->
     if lines.is_empty() {
         return Err("計測対象の住所がありません".into());
     }
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     let (unsorted, sorted) = if reverse {
         let mut coords = lines
             .iter()
@@ -47,6 +48,28 @@ pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool, reverse: bool) ->
                 Ok((a.trim().parse()?, b.trim().parse()?))
             })
             .collect::<Result<Vec<_>>>()?;
+        for key in [
+            "resolved",
+            "sea_or_outside",
+            "undetermined",
+            "out_of_radius",
+            "invalid_input",
+        ] {
+            counts.insert(key, 0);
+        }
+        for &(y, x) in &coords {
+            use ReverseStatus::*;
+            let key = match d.try_reverse(y, x, ReverseOptions::default())?.status {
+                FeatureDisabled => return Err("FeatureDisabled: reverse feature required".into()),
+                Unsupported => return Err("Unsupported: dictionary has no reverse index".into()),
+                Resolved(_) => "resolved",
+                SeaOrOutside => "sea_or_outside",
+                UndeterminedArea => "undetermined",
+                OutOfRadius { .. } => "out_of_radius",
+                InvalidInput => "invalid_input",
+            };
+            *counts.entry(key).or_default() += 1;
+        }
         let query = |(y, x)| {
             let r = d.try_reverse(y, x, ReverseOptions::default())?;
             if matches!(r.status, ReverseStatus::Unsupported) {
@@ -59,6 +82,17 @@ pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool, reverse: bool) ->
         coords.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         (u, measure(&coords, query)?)
     } else {
+        for key in ["resolved", "ambiguous", "unresolved"] {
+            counts.insert(key, 0);
+        }
+        for s in &lines {
+            let key = match d.try_forward(s)?.status {
+                GeocodeStatus::Resolved(_) => "resolved",
+                GeocodeStatus::Ambiguous(_) => "ambiguous",
+                GeocodeStatus::Unresolved(_) => "unresolved",
+            };
+            *counts.entry(key).or_default() += 1;
+        }
         let query = |s: &str| {
             black_box(d.try_forward(black_box(s))?);
             Ok(())
@@ -67,7 +101,7 @@ pub fn run(d: &Dict<'_>, path: Option<&String>, compact: bool, reverse: bool) ->
         lines.sort_unstable();
         (u, measure(&lines, query)?)
     };
-    let result = json!({"mode":if reverse{"reverse"}else{"forward"},"input_count":lines.len(),"synthetic":path.is_none(),"warmup":1000,"unsorted":unsorted,"sorted":sorted});
+    let result = json!({"status_counts":counts,"mode":if reverse{"reverse"}else{"forward"},"input_count":lines.len(),"synthetic":path.is_none(),"warmup":1000,"unsorted":unsorted,"sorted":sorted});
     if compact {
         println!("{result}")
     } else {

@@ -1,3 +1,13 @@
+use rayon::prelude::*;
+use rstar::{AABB, RTree, primitives::GeomWithData};
+fn envelope(b: geo::Rect) -> AABB<[f64; 2]> {
+    AABB::from_corners([b.min().x, b.min().y], [b.max().x, b.max().y])
+}
+#[derive(Deserialize)]
+struct Collection<'a> {
+    #[serde(borrow)]
+    features: Vec<&'a serde_json::value::RawValue>,
+}
 use super::*;
 use geo::{
     BooleanOps, BoundingRect, Buffer, Coord, Distance, Euclidean, LineString, MapCoords,
@@ -147,46 +157,57 @@ fn partition(overlap: &Shape, a: &Shape, b: &Shape, radius: f64) -> Shape {
             out.push(Polygon::new(LineString::new(pts), vec![]))
         }
     }
-    let mut keep = vec![];
-    for p in overlap {
-        let Some(rect) = p.bounding_rect() else {
-            continue;
-        };
-        let k = 111320. * rect.center().y.to_radians().cos();
-        // Artificial clip edges lie outside the r-neighbourhood of the overlap.
-        let pad = Coord {
-            x: 2. * radius / k,
-            y: 2. * radius / 110950.,
-        };
-        let window = geo::Rect::new(rect.min() - pad, rect.max() + pad).to_polygon();
-        let a = project(&a.intersection(&window), k);
-        let b = project(&b.intersection(&window), k);
-        let f = |c| Euclidean.distance(&Point(c), &a) - Euclidean.distance(&Point(c), &b);
-        let shape = project(&MultiPolygon(vec![p.clone()]), k);
-        let Some(rect) = shape.bounding_rect() else {
-            continue;
-        };
-        let l = rect.min();
-        let h = rect.max();
-        let mut tris = vec![];
-        visit([l, Coord { x: h.x, y: l.y }, h], &f, 0, &mut tris);
-        visit([l, h, Coord { x: l.x, y: h.y }], &f, 0, &mut tris);
-        keep.extend(inverse(&shape.intersection(&MultiPolygon(tris)), k))
-    }
-    MultiPolygon(keep)
+    let keep: Vec<Vec<_>> = overlap
+        .0
+        .par_iter()
+        .map(|p| {
+            let mut keep = Vec::new();
+            let Some(rect) = p.bounding_rect() else {
+                return keep;
+            };
+            let k = 111320. * rect.center().y.to_radians().cos();
+            // Artificial clip edges lie outside the r-neighbourhood of the overlap.
+            let pad = Coord {
+                x: 2. * radius / k,
+                y: 2. * radius / 110950.,
+            };
+            let window = geo::Rect::new(rect.min() - pad, rect.max() + pad).to_polygon();
+            let a = project(&a.intersection(&window), k);
+            let b = project(&b.intersection(&window), k);
+            let f = |c| Euclidean.distance(&Point(c), &a) - Euclidean.distance(&Point(c), &b);
+            let shape = project(&MultiPolygon(vec![p.clone()]), k);
+            let Some(rect) = shape.bounding_rect() else {
+                return keep;
+            };
+            let l = rect.min();
+            let h = rect.max();
+            let mut tris = vec![];
+            visit([l, Coord { x: h.x, y: l.y }, h], &f, 0, &mut tris);
+            visit([l, h, Coord { x: l.x, y: h.y }], &f, 0, &mut tris);
+            keep.extend(inverse(&shape.intersection(&MultiPolygon(tris)), k));
+            keep
+        })
+        .collect();
+    MultiPolygon(keep.into_iter().flatten().collect())
 }
 impl Land {
-    pub fn load(dir: &Path, source: &Value) -> Result<Option<Self>> {
+    pub fn load(dir: &Path, source: &Value, codes: &[u32]) -> Result<Option<Self>> {
         let path = dir.join("boundary.geojson");
         if !path.try_exists()? {
             return Ok(None);
         }
-        let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let start = std::time::Instant::now();
+        let mask_only = source
+            .get("mask_outside_municipalities")
+            .map(|v| v.as_bool().ok_or("invalid mask option"))
+            .transpose()?
+            .unwrap_or(false);
+        let data = fs::read(path)?;
+        let collection: Collection = serde_json::from_slice(&data)?;
         let mut parts = BTreeMap::<u32, Vec<Shape>>::new();
-        for feature in data["features"]
-            .as_array()
-            .ok_or("GeoJSON FeatureCollection")?
-        {
+        let mut outside = Vec::new();
+        for raw_feature in collection.features {
+            let feature: Value = serde_json::from_str(raw_feature.get())?;
             let pr = &feature["properties"];
             let code = pr
                 .get("lg_code")
@@ -222,13 +243,18 @@ impl Land {
             };
             for p in polys {
                 // Even-odd overlay nodes self-intersections before dissolving features.
-                let shape = MultiPolygon(vec![polygon(p)?]).union(&MultiPolygon(vec![]));
+                let polygon = polygon(p)?;
+                if mask_only && code != 0 && codes.binary_search(&code).is_err() {
+                    outside.push(polygon);
+                    continue;
+                }
+                let shape = MultiPolygon(vec![polygon]).union(&MultiPolygon(vec![]));
                 parts.entry(code).or_default().push(shape);
             }
         }
         drop(data);
         let areas = parts
-            .into_iter()
+            .into_par_iter()
             .map(|(code, group)| (code, dissolve(group)))
             .collect();
         let radius = match source.get("coastal_margin_m") {
@@ -245,10 +271,17 @@ impl Land {
             cuts: 0,
             overlaps: 0,
         };
-        land.prepare();
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("N03 input + dissolve {:?}", start.elapsed());
+        }
+        land.prepare(&outside);
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("N03 total {:?}", start.elapsed());
+        }
         Ok(Some(land))
     }
-    fn prepare(&mut self) {
+    fn prepare(&mut self, outside: &[Polygon]) {
+        let start = std::time::Instant::now();
         let mut layers = vec![];
         // U is the union of the original land shapes. Restrict each difference
         // to members whose bounds touch the expanded component.
@@ -256,23 +289,41 @@ impl Land {
             .areas
             .values()
             .flat_map(|g| g.iter())
+            .chain(outside)
             .filter_map(|p| Some((p.bounding_rect()?, p)))
             .collect();
-        let mut boxes = Vec::new();
+        let index = RTree::bulk_load(
+            mask.iter()
+                .enumerate()
+                .map(|(i, (r, _))| {
+                    GeomWithData::new(rstar::primitives::Rectangle::from_aabb(envelope(*r)), i)
+                })
+                .collect(),
+        );
         for (&code, land) in &self.areas {
-            let bounds = land.bounding_rect();
-            // BTreeMap order fixes the first matching land owner independently of input order.
-            for ((_, other, _), prev) in layers.iter().zip(&boxes) {
-                if bounds.zip(*prev).is_some_and(|(a, b)| a.intersects(&b))
-                    && !land.intersection(*other).0.is_empty()
-                {
-                    self.overlaps += 1
-                }
-            }
-            boxes.push(bounds);
             layers.push((code, land, MultiPolygon(vec![])));
         }
-        for (m, p, margin) in &mut layers {
+        let boxes: Vec<_> = layers.iter().map(|(_, g, _)| g.bounding_rect()).collect();
+        self.overlaps = layers
+            .par_iter()
+            .enumerate()
+            .map(|(i, (_, land, _))| {
+                layers[..i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, (_, other, _))| {
+                        boxes[i]
+                            .zip(boxes[*j])
+                            .is_some_and(|(a, b)| a.intersects(&b))
+                            && !land.intersection(*other).0.is_empty()
+                    })
+                    .count()
+            })
+            .sum();
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("overlap {:?}", start.elapsed());
+        }
+        layers.par_iter_mut().for_each(|(m, p, margin)| {
             if self.radius > 0. && *m != 0 {
                 let mut parts = Vec::new();
                 for poly in p.into_iter() {
@@ -302,8 +353,33 @@ impl Land {
                     };
                     let mut sea = inverse(&expanded, k);
                     if let Some(bounds) = sea.bounding_rect() {
-                        for (_, land) in mask.iter().filter(|(r, _)| r.intersects(&bounds)) {
-                            sea = sea.difference(*land)
+                        let mut nearby: Vec<_> = index
+                            .locate_in_envelope_intersecting(&envelope(bounds))
+                            .map(|x| x.data)
+                            .collect();
+                        nearby.sort_unstable();
+                        // Difference is order-sensitive after rounding. Clip large neighbours
+                        // outside a padded window; keep the edge away from the output.
+                        let pad = Coord { x: 1e-5, y: 1e-5 };
+                        let window =
+                            geo::Rect::new(bounds.min() - pad, bounds.max() + pad).to_polygon();
+                        let mut neighbours = vec![];
+                        for i in nearby {
+                            let (r, land) = mask[i];
+                            if land.exterior().0.len() > 512
+                                && (r.width() > bounds.width() * 4.
+                                    || r.height() > bounds.height() * 4.)
+                            {
+                                let local = land.intersection(&window);
+                                if !local.0.is_empty() {
+                                    neighbours.push(local)
+                                }
+                            } else {
+                                neighbours.push(MultiPolygon(vec![land.clone()]))
+                            }
+                        }
+                        if !neighbours.is_empty() {
+                            sea = sea.difference(&dissolve(neighbours));
                         }
                     }
                     if !sea.0.is_empty() {
@@ -312,6 +388,9 @@ impl Land {
                 }
                 *margin = dissolve(parts);
             }
+        });
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("buffers {:?}", start.elapsed());
         }
         let bounds: Vec<_> = layers.iter().map(|(_, _, g)| g.bounding_rect()).collect();
         for i in 0..layers.len() {
@@ -347,12 +426,14 @@ impl Land {
             self.margins.insert(code, margin);
         }
     }
-    pub fn grid(&self, lg: &[u32]) -> Result<Grid> {
+    pub fn grid(&self, lg: &[u32], lite: bool) -> Result<Grid> {
         let mut grid = Grid {
+            lite,
             cuts: self.cuts,
             overlaps: self.overlaps,
             ..Grid::default()
         };
+        let mut jobs = vec![];
         for (&code, land) in &self.areas {
             let m = if code == 0 {
                 u16::MAX
@@ -362,11 +443,26 @@ impl Land {
                 grid.unknown.push(format!("{code:06}"));
                 u16::MAX
             };
-            grid.add(m, false, land)?;
+            jobs.push((m, false, land));
         }
         for (&code, margin) in &self.margins {
             if let Ok(i) = lg.binary_search(&code) {
-                grid.add(i.try_into()?, true, margin)?
+                jobs.push((i.try_into()?, true, margin))
+            }
+        }
+        for batch in jobs.chunks(16) {
+            let maps: Vec<_> = batch
+                .par_iter()
+                .map(|&(m, margin, shape)| {
+                    let mut local = Grid::default();
+                    local.add(m, margin, shape).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(local.pieces)
+                })
+                .collect();
+            for map in maps {
+                for (key, values) in map? {
+                    grid.pieces.entry(key).or_default().extend(values)
+                }
             }
         }
         grid.finish()?;
@@ -375,6 +471,113 @@ impl Land {
 }
 type XY = (i64, i64);
 type Rings = Vec<Vec<XY>>;
+type Piece = (u16, bool, Rings);
+fn cross(a: XY, b: XY, c: XY) -> i64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+// Each interior degree-two vertex is removed on both sides or neither.
+// Never move a cell seam. A swept triangle must contain no other vertex,
+// and no unrelated segment may touch the replacement chord.
+fn simplify_cell(parts: &mut [Piece]) {
+    use std::collections::BTreeSet;
+    let mut seen = BTreeSet::new();
+    let mut locked = BTreeSet::new();
+    let mut candidates = vec![];
+    for (_, _, rings) in parts.iter_mut() {
+        for r in rings {
+            r.dedup();
+            if r.len() > 3 && r.first() == r.last() {
+                r.pop();
+            }
+            for &p in r.iter() {
+                if seen.insert(p) {
+                    candidates.push(p)
+                }
+            }
+        }
+    }
+    if candidates.len() > 512 {
+        return;
+    }
+    for p in candidates {
+        if locked.contains(&p) || p.0 <= 0 || p.1 <= 0 || p.0 >= 31250 || p.1 >= 31250 {
+            continue;
+        }
+        let mut pair = None;
+        let mut count = 0;
+        let mut expands = false;
+        let mut valid = true;
+        for (_, _, rings) in parts.iter() {
+            for (idx, r) in rings.iter().enumerate() {
+                for (i, &v) in r.iter().enumerate().filter(|(_, v)| **v == p) {
+                    if idx != 0 || r.len() <= 3 {
+                        valid = false;
+                        break;
+                    }
+                    let a = r[(i + r.len() - 1) % r.len()];
+                    let b = r[(i + 1) % r.len()];
+                    let ab = (a.min(b), a.max(b));
+                    if pair.is_some_and(|old| old != ab) {
+                        valid = false;
+                        break;
+                    }
+                    pair = Some(ab);
+                    count += 1;
+                    let turn = cross(a, v, b);
+                    let signed = area(r);
+                    expands |= turn != 0 && turn.signum() != signed.signum();
+                    if (signed - turn).signum() != signed.signum() {
+                        valid = false
+                    }
+                }
+            }
+        }
+        let Some((a, b)) = pair else { continue };
+        if !valid || count > 2 || count == 1 && expands || a == b {
+            continue;
+        }
+        let len = (a.0 - b.0).pow(2) + (a.1 - b.1).pow(2);
+        let err = cross(a, b, p);
+        // 100 E7 units (~1.1 m), no adjacent removals in this pass.
+        if err * err > 10000 * len || (a.0 - p.0) * (b.0 - p.0) + (a.1 - p.1) * (b.1 - p.1) >= 0 {
+            continue;
+        }
+        for (_, _, rings) in parts.iter() {
+            for r in rings {
+                for (&u, &v) in r.iter().zip(r.iter().cycle().skip(1)) {
+                    if u == p || v == p {
+                        continue;
+                    }
+                    if u != a && u != b {
+                        let t = [cross(a, b, u), cross(b, p, u), cross(p, a, u)];
+                        if t.iter().all(|&x| x >= 0) || t.iter().all(|&x| x <= 0) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if u != a
+                        && u != b
+                        && v != a
+                        && v != b
+                        && cross(a, b, u).signum() * cross(a, b, v).signum() <= 0
+                        && cross(u, v, a).signum() * cross(u, v, b).signum() <= 0
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if valid {
+            locked.extend([a, b]);
+            for (_, _, rings) in parts.iter_mut() {
+                for r in rings {
+                    r.retain(|&v| v != p)
+                }
+            }
+        }
+    }
+}
 fn area(v: &[XY]) -> i64 {
     v.iter()
         .zip(v.iter().cycle().skip(1))
@@ -437,6 +640,7 @@ fn slice(rings: &Rings, x: i64, y: i64, step: i64) -> (Rings, i64) {
 }
 #[derive(Default)]
 pub struct Grid {
+    lite: bool,
     l1: Vec<u32>,
     l2: Vec<u32>,
     cells: Vec<BoundaryCellHeader>,
@@ -447,7 +651,7 @@ pub struct Grid {
     unknown: Vec<String>,
     overlaps: usize,
     max: usize,
-    pieces: BTreeMap<usize, Vec<(u16, bool, Rings)>>,
+    pieces: BTreeMap<usize, Vec<Piece>>,
 }
 impl Grid {
     fn add(&mut self, m: u16, margin: bool, shape: &Shape) -> Result<()> {
@@ -466,7 +670,7 @@ impl Grid {
             let (x0, y0) = snap(&b.min());
             let (x1, y1) = snap(&b.max());
             let step = i64::from(L1_STEP_E7);
-            self.l1.resize(L1_ROWS * L1_COLS, 0);
+
             for row in y0.max(0) / step..=(y1 - 1).min(L1_ROWS as i64 * step - 1) / step {
                 for col in x0.max(0) / step..=(x1 - 1).min(L1_COLS as i64 * step - 1) / step {
                     let block = row as usize * L1_COLS + col as usize;
@@ -491,9 +695,12 @@ impl Grid {
         Ok(())
     }
     fn cell(&mut self, key: usize) -> Result<u32> {
-        let Some(parts) = self.pieces.remove(&key) else {
+        let Some(mut parts) = self.pieces.remove(&key) else {
             return Ok(0);
         };
+        if self.lite {
+            simplify_cell(&mut parts);
+        }
         let mut c = BoundaryCellHeader {
             poly_offset: self.polys.len().try_into()?,
             poly_count: parts.len().try_into()?,
@@ -582,4 +789,53 @@ impl Grid {
         };
         json!({"grid_l1":ratios(&self.l1),"grid_l2":ratios(&self.l2),"max_cell_vertices":self.max,"strait_splits":self.cuts,"overlapping_municipality_pairs":self.overlaps,"unknown_lg_codes":self.unknown,"unknown_count":self.unknown.len()})
     }
+}
+
+#[test]
+fn shared_bend_and_protected_rings() {
+    let p = (5010, 5000);
+    let a = (5000, 0);
+    let b = (5000, 10000);
+    let hole = vec![(100, 100), (100, 500), (500, 500), (500, 100)];
+    let island = vec![(200, 200), (202, 200), (200, 202)];
+    let mut parts = vec![
+        (
+            1,
+            false,
+            vec![vec![(0, 0), a, p, b, (0, 10000)], hole.clone()],
+        ),
+        (2, false, vec![vec![a, (10000, 0), (10000, 10000), b, p]]),
+        (3, false, vec![island.clone()]),
+    ];
+    let mut junction = parts.clone();
+    junction.push((4, false, vec![vec![p, (5100, 5100), (5200, 5000)]]));
+    simplify_cell(&mut junction);
+    assert!(junction[0].2[0].contains(&p));
+    simplify_cell(&mut parts);
+    for (_, _, rings) in &parts[..2] {
+        assert!(!rings[0].contains(&p));
+        assert!(rings[0].contains(&a) && rings[0].contains(&b));
+    }
+    assert_eq!(parts[0].2[1], hole);
+    assert_eq!(parts[2].2[0], island);
+}
+
+#[test]
+fn neighbouring_land_is_mask_only() {
+    let dir = std::env::temp_dir().join(format!("mask-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let feature = |code: &str, x: f64, y: f64| json!({"properties":{"N03_007":code},"geometry":{"type":"Polygon","coordinates":[[[x,35.0],[y,35.0],[y,35.01],[x,35.01],[x,35.0]]]}});
+    let geo = json!({"features":[feature("14101",139.,139.01),feature("14104",139.01,139.02)]});
+    fs::write(dir.join("boundary.geojson"), geo.to_string()).unwrap();
+    let land = Land::load(
+        &dir,
+        &json!({"mask_outside_municipalities":true}),
+        &[141011],
+    )
+    .unwrap()
+    .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(land.areas.len(), 1);
+    assert!(!land.contains(141011, 35.005, 139.01015));
+    assert!(land.contains(141011, 35.005, 138.99985));
 }

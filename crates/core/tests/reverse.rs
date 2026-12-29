@@ -241,3 +241,53 @@ fn reject_resealed_corruption() {
     seal(&mut bad, h).unwrap();
     assert!(Dict::open_verified(&bad).is_err())
 }
+
+#[test]
+fn lite_layout_and_coincident_towns() {
+    use jgeocode_format::{ProfileFlags, inspect, seal};
+    use std::{fs, path::Path};
+    let dir = std::env::temp_dir().join(format!("lite-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let src = Path::new(DIR);
+    fs::copy(src.join("boundary.geojson"), dir.join("boundary.geojson")).unwrap();
+    let mut meta: Value =
+        serde_json::from_slice(&fs::read(src.join("source.json")).unwrap()).unwrap();
+    meta["poly_fiscal_year"] = 2026.into();
+    meta["isj_fiscal_year"] = 2025.into();
+    fs::write(dir.join("source.json"), meta.to_string()).unwrap();
+    let csv = fs::read_to_string(src.join("abr.csv")).unwrap();
+    let extra = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace(",1,試験町,", ",2,別町,");
+    fs::write(
+        dir.join("abr.csv"),
+        format!("{}\n{extra}\n", csv.trim_end()),
+    )
+    .unwrap();
+    let bytes = jgeocode_builder::build_profile(&dir, true, None)
+        .unwrap()
+        .bytes;
+    fs::remove_dir_all(dir).unwrap();
+    let (mut h, entries) = inspect(&bytes, true).unwrap();
+    assert_eq!((h.isj_fiscal_year, h.poly_fiscal_year), (2025, 2026));
+    assert_eq!(h.profile_flags, ProfileFlags::HAS_REV.bits());
+    for k in [BlockSoA, RsdtSoA, CoordOverflow, RevPoints] {
+        assert!(!entries.iter().any(|e| e.section_id == k as u16));
+    }
+    let d = Dict::open_verified(&bytes).unwrap();
+    let r = d
+        .try_reverse(35.6895, 139.6917, Default::default())
+        .unwrap();
+    assert!(
+        r.warnings
+            .contains(ReverseWarningFlags::COINCIDENT_POINTS_EXIST)
+    );
+    assert!(matches!(r.status,ReverseStatus::Resolved(a) if a.machiaza_id==Some(MachiazaId(1))));
+    drop(d);
+    let mut bad = bytes;
+    h.profile_flags |= ProfileFlags::HAS_BLOCK.bits();
+    seal(&mut bad, h).unwrap();
+    assert!(Dict::open(&bad).is_err() && Dict::open_verified(&bad).is_err());
+}

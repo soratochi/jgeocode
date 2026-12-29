@@ -66,7 +66,7 @@ target/release/jgeocode bench --mode reverse --json tmp/standard.jagc
 - 分割 CSV では名寄せ後の ISJ 補完候補だけを原陸地と海側マージンの両方で検査し、辺上と頂点上も受け付ける。ABR 正本には座標の基本検査を適用する。境界ファイルは CSV のハッシュ検査対象外。出典や加工内容は `source.json` に含める。
 - `coastal_margin_m` をマニフェスト直下に指定できる（既定25、0で無効）。陸地マスクを引いた外側だけを別レイヤに格納する。水域の区別には境界形状を使い、湖沼等の穴も水域とする。原陸地の重複は未定地、自治体コード昇順の順で判定し、重複した組数を `spatial.overlapping_municipality_pairs` に記録する。生成時のバッファは局所平面近似で、密な外環では膨張処理を二段階に分け、中間形状だけを簡略化する。海峡の等距離線は重複域の周囲を半径の2倍まで切り出し、距離差を三角形上で適応分割した近似。検索は E7 整数グリッドと半開区間の内外判定を使う。
 - 既定の探索半径は500 m。範囲内に点がなければ自治体のみを返し、`--strict-radius` では OutOfRadius を返す。距離は GRS80 の局所曲率による近似値。競合は MatchLevel の大きい順（号、街区、町字）、同じ階層なら行 ID の小さい順に解決する。海上マージンを使いたくないときは `--no-coastal-margin` を指定する。
-- Lite は逆引き点と R-Tree を省略し、町字代表点を自治体内で走査する。正引き用の列は保持する。逆引きのエラーを区別するには `try_reverse` を使う。互換 API の `reverse` は辞書読取エラーを Unsupported にする。
+- Lite は街区・住居・座標差分のオーバーフロー列・逆引き点・R-Tree を省略し、境界を簡略化する。逆引きでは自治体内の町字代表点を走査し、正引きでは町字に続く番地や建物名を原文のまま residual に残す。逆引きのエラーを区別するには `try_reverse` を使う。互換 API の `reverse` は辞書読取エラーを Unsupported にする。
 - 逆引きベンチの任意入力は UTF-8、ヘッダなしの1行1組 `緯度,経度`。省略時は合成3地点を使用する。座標のパースとソートは計測外。判定例は [reverse_golden.jsonl](eval/datasets/reverse_golden.jsonl) に収録している。
 
 ## 利用上の注意
@@ -103,3 +103,10 @@ cargo test -p jgeocode-core --no-default-features --features mmap
 cargo test -p jgeocode-core --no-default-features --features mmap,reverse
 cargo test --test zero_alloc -- --test-threads=1
 ```
+
+### CLI と実データの設定
+
+- 上の合成例では正引きの `coord` と逆引きの `matched_coord` を整数の `{"lat_e7":356895000,"lon_e7":1396917000}` で返す。単位は 10⁻⁷ 度。
+- 数値をパースできない場合や未知のオプションは終了コード 1。逆引きで解釈可能な範囲外の値（NaN、inf、負距離）は終了コード 0 で `InvalidInput` を返す。`--max-distance-m=500` と末尾の `--help` も使用できる。
+- bench の `status_counts` は入力1巡分。CLI の既定 feature は reverse。逆引きベンチは機能無効時に `FeatureDisabled`、非対応辞書で `Unsupported` を表示し終了コード 1 を返す。
+- source.json の `mask_outside_municipalities: true` は収録外自治体を海岸マージンから差し引き、検索対象から除く。`omit_conflicting_parcel_ids: true` は属性が矛盾する地番 ID を全行除外し、監査 stats の omitted_parcel_ids と omitted_parcel_rows に記録する。両設定とも既定値は false。処理別の経過時間は環境変数 JGEOCODE_TIMINGS=1 で標準エラーに出力する。

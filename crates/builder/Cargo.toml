@@ -11,11 +11,10 @@ jgeocode-format = {path = "../format"}
 bytemuck.workspace = true
 csv.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = {workspace=true, features=["raw_value"]}
 sha2.workspace = true
 encoding_rs = "=0.8.35"
 encoding_rs_io = "0.1"
 
-[features]
-default = ["reverse"]
-reverse = []
+rayon = "=1.10.0"
+rstar = "0.12"

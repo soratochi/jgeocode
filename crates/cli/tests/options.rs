@@ -54,7 +54,13 @@ fn policies() {
         serde_json::from_str(&cli(&["forward", "--json", path, "中央区本町2"], true)).unwrap();
     assert_eq!(r["status"], "Ambiguous");
     assert_eq!(r["candidates"][0]["lg_code"], "271284");
-    assert!(cli(&["reverse", path, "35", "139"], true).contains("Unsupported"));
+    let unavailable = if cfg!(feature = "reverse") {
+        "Unsupported"
+    } else {
+        "FeatureDisabled"
+    };
+    assert!(cli(&["reverse", path, "35", "139"], true).contains(unavailable));
+    assert!(cli(&["bench", "--mode=reverse", path], false).contains(unavailable));
     let mut b = fs::read(path).unwrap();
     *b.last_mut().unwrap() ^= 1;
     fs::write(path, b).unwrap();
@@ -73,4 +79,74 @@ fn policies() {
     }
     fs::remove_dir(dir).unwrap();
     cli(&["verify", path], false);
+}
+
+#[test]
+fn option_diagnostics() {
+    cli(&["reverse", "missing", "35", "139", "--help"], true);
+    for args in [
+        vec!["bench", "--mode", "bogus"],
+        vec!["bench", "--iterations", "0"],
+        vec!["forward", "--oops"],
+        vec![
+            "build",
+            "../../eval/fixtures/reverse_dict",
+            "missing-parent/out.jagc",
+        ],
+    ] {
+        let msg = cli(&args, false);
+        assert!(msg.starts_with("jgeocode: ") && msg.lines().count() == 1);
+        assert!(msg.contains(if args[0] == "build" {
+            "missing-parent"
+        } else {
+            args[1]
+        }));
+    }
+}
+#[cfg(feature = "reverse")]
+#[test]
+fn coordinates_and_bench() {
+    let dir = std::env::temp_dir().join(format!("cli-rev-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let f = dir.join("test.jagc");
+    let path = f.to_str().unwrap();
+    cli(&["build", "../../eval/fixtures/reverse_dict", path], true);
+    let parse =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&cli(args, true)).unwrap();
+    let xy = serde_json::json!({"lat_e7":356895000,"lon_e7":1396917000});
+    assert_eq!(
+        parse(&["forward", path, "東京都新宿区試験町1-1", "--json"])["coord"],
+        xy
+    );
+    assert_eq!(
+        parse(&[
+            "reverse",
+            path,
+            "35.6895",
+            "139.6917",
+            "--max-distance-m=500",
+            "--json"
+        ])["matched_coord"],
+        xy
+    );
+    for lat in ["NaN", "inf"] {
+        assert_eq!(
+            parse(&["reverse", path, lat, "139", "--json"])["status"],
+            "InvalidInput"
+        );
+    }
+    cli(&["reverse", path, "bad", "139"], false);
+    for mode in ["forward", "reverse"] {
+        let b = parse(&["bench", path, "--mode", mode, "--json"]);
+        assert_eq!(
+            b["status_counts"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|n| n.as_u64().unwrap())
+                .sum::<u64>(),
+            b["input_count"].as_u64().unwrap()
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

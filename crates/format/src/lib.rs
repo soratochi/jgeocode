@@ -436,3 +436,23 @@ fn spatial_sizes() {
         [8, 12, 8, 16, 24, 16]
     );
 }
+
+impl ProfileFlags {
+    /// Validate the optional section groups before constructing any views.
+    /// HAS_REV denotes the grid. Legacy Lite files can include forward
+    /// blocks without a reverse point tree.
+    pub fn matches_sections(&self, present: impl Fn(SectionKind) -> bool) -> bool {
+        use SectionKind::*;
+        let block = self.contains(Self::HAS_BLOCK);
+        let rsdt = self.contains(Self::HAS_RSDT);
+        let rev = self.contains(Self::HAS_REV);
+        block == present(BlockSoA)
+            && rsdt == present(RsdtSoA)
+            && (!rsdt || block)
+            && block == present(CoordOverflow)
+            && [GridL1, GridL2, BoundaryGeom]
+                .into_iter()
+                .all(|k| present(k) == rev)
+            && (!present(RevPoints) || rev && block)
+    }
+}

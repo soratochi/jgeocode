@@ -120,6 +120,16 @@ fn zero_alloc() {
                     .unwrap()
                     .bytes;
             let dict = Dict::open_verified(&bytes).unwrap();
+            if lite {
+                COUNT.store(0, Relaxed);
+                for _ in 0..1000 {
+                    assert!(
+                        matches!(std::hint::black_box(dict.geocode("東京都新宿区試験町１-1 甲ビル")).status,
+                    GeocodeStatus::Resolved(a) if a.match_level==MatchLevel::Town && a.matched_raw=="東京都新宿区試験町" && a.residual=="１-1 甲ビル")
+                    );
+                }
+                assert_eq!(COUNT.load(Relaxed), 0);
+            }
             for (y, x, status) in [
                 (35.6895, 139.6917, 0),
                 (27.10002, 142.20002, 0),

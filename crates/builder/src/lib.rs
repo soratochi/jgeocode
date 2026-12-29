@@ -350,17 +350,24 @@ pub fn build_profile(
         }
     }
     let snapshot = source["snapshot"].as_u64().ok_or("snapshot")?.try_into()?;
-    let geo = spatial::Land::load(dir, &source)?;
+    let started = std::time::Instant::now();
+    let mut tree = tree::Tree::default();
+    let mut input = source
+        .get("files")
+        .map(|_| multi::Input::new(dir, &source, snapshot, None))
+        .transpose()?;
+    let codes = input.as_ref().map_or_else(|| vec![0], multi::Input::codes);
+    if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+        eprintln!("partition {:?}", started.elapsed());
+    }
+    let geo = spatial::Land::load(dir, &source, &codes)?;
     if lite && geo.is_none() {
         return Err("lite requires boundary.geojson".into());
     }
     let validator = external.or(geo.as_ref().map(|g| g as &dyn SpatialValidator));
-    let mut tree = tree::Tree::default();
-    let mut input = source
-        .get("files")
-        .map(|_| multi::Input::new(dir, &source, snapshot, validator))
-        .transpose()?;
-    let codes = input.as_ref().map_or_else(|| vec![0], multi::Input::codes);
+    if let Some(i) = input.as_mut() {
+        i.validator = validator;
+    }
     let mut metrics = multi::Stats::default();
     let mut records = 0;
     let mut prefs = std::collections::BTreeSet::new();
@@ -523,7 +530,7 @@ pub fn build_profile(
                 }
                 for block in town.chunk_by(|a, b| (a.block, a.branch) == (b.block, b.branch)) {
                     let b = &block[0];
-                    if b.no_block {
+                    if lite || b.no_block {
                         continue;
                     }
                     if input.is_none() {
@@ -731,11 +738,23 @@ pub fn build_profile(
         ),
         (CoordOverflow, col(&overflow).1.to_vec()),
     ];
+    if lite {
+        sections.retain(|(kind, _)| !matches!(kind, BlockSoA | RsdtSoA | CoordOverflow));
+    }
     let mut audit = meta;
     let mut profile_flags = (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits();
+    if lite {
+        profile_flags = 0;
+    }
+    if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+        eprintln!("tables {:?}", started.elapsed());
+    }
     if let Some(land) = geo {
         profile_flags |= ProfileFlags::HAS_REV.bits();
-        let grid = land.grid(&lg)?;
+        let grid = land.grid(&lg, lite)?;
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("grid complete {:?}", started.elapsed());
+        }
         audit["spatial"] = grid.stats();
         audit["spatial"]["coincident_points"] = json!(
             tree.duplicates as u64

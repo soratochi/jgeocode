@@ -6,9 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-jgeocode-core = {path = "../core"}
+jgeocode-core = {path = "../core", default-features=false}
 jgeocode-builder = {path = "../builder"}
 serde_json.workspace = true
 [[bin]]
 name = "jgeocode"
 path = "src/main.rs"
+
+[features]
+default = ["reverse"]
+reverse = ["jgeocode-core/reverse"]
