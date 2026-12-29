@@ -42,6 +42,64 @@ fn output(r: &GeocodeResult) -> Value {
     v["warnings"] = json!(warnings(r.warnings));
     v
 }
+// The Windows cache manager can keep every mapped page resident during a
+// sequential checksum. Bound the CLI process only, after all ETL buffers have
+// been released. The mapping stays intact; clean pages can be read again.
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn bound_verification(file: &fs::File) -> Result<()> {
+    use std::ffi::c_void;
+    const LIMIT: usize = 3 << 30;
+    const HARD_MAX: u32 = 4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSizeEx(
+            process: *mut c_void,
+            min: usize,
+            max: usize,
+            flags: u32,
+        ) -> i32;
+    }
+    if file.metadata()?.len() > LIMIT as u64 {
+        // SAFETY: GetCurrentProcess provides a valid pseudo-handle for this
+        // one-shot command. The quota takes sizes by value and no buffers.
+        if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1 << 20, LIMIT, HARD_MAX) } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+// Stage next to the destination so publication is a single rename.
+struct Pending(std::path::PathBuf);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn build_checked(path: &Path, lite: bool, out: &Path) -> Result<jgeocode_builder::Build> {
+    let tmp = out.with_extension(format!("jagc.{}.part", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let handle = options.create_new(true).read(true).write(true).open(&tmp)?;
+    let pending = Pending(tmp);
+    let file = handle;
+    let result = jgeocode_builder::build_to(path, lite, &file)?;
+    {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        bound_verification(&file)?;
+        // SAFETY: this fresh private file has a single writer. All buffered
+        // writes have finished and the mapping is dropped before publication.
+        let bytes = unsafe { memmap2::Mmap::map(&file)? };
+        Dict::open_verified(&bytes)?;
+    }
+    drop(file);
+    fs::rename(&pending.0, out)?;
+    Ok(result)
+}
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or("コマンドを指定してください")?;
@@ -148,8 +206,7 @@ fn run() -> Result<()> {
             )
             .into());
         }
-        let mut result = jgeocode_builder::build_profile(path, lite, None)?;
-        Dict::open_verified(&result.bytes)?;
+        let mut result = build_checked(path, lite, out)?;
         result.audit["smoke"] = json!({"verified":true});
         if result.audit["source"].get("files").is_some() {
             use std::io::Write;
@@ -161,19 +218,39 @@ fn run() -> Result<()> {
             }
             log.flush()?;
         }
-        fs::write(out, &result.bytes)?;
+
         fs::write(
             out.with_file_name("build_audit.json"),
             serde_json::to_vec_pretty(&result.audit)?,
         )?;
-        println!("{} ({} bytes)", out.display(), result.bytes.len());
+        println!("{} ({} bytes)", out.display(), result.audit["total_bytes"]);
         return Ok(());
     }
     if path.is_dir() {
         return Err("ディレクトリではなく辞書ファイルを指定してください".into());
     }
-    let bytes = fs::read(path)
-        .map_err(|e| format!("辞書 {} を読み込めません ({})", path.display(), e.kind()))?;
+    let read_error =
+        |e: std::io::Error| format!("辞書 {} を読み込めません ({})", path.display(), e.kind());
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    let bytes = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .map_err(read_error)?;
+        if file.metadata()?.len() == 0 {
+            return Err("empty dictionary".into());
+        }
+        if verify {
+            bound_verification(&file)?;
+        }
+        // SAFETY: FILE_SHARE_READ excludes writers and deletion for the
+        // lifetime of the read-only mapping. The mapping keeps the file open.
+        unsafe { memmap2::Mmap::map(&file)? }
+    };
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    let bytes = fs::read(path).map_err(read_error)?;
     let d = if verify {
         Dict::open_verified(&bytes)
     } else {

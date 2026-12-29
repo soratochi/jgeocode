@@ -253,7 +253,19 @@ impl View<'_> {
         // Second pass collects only survivors. Never prune on numeric depth.
         self.matches(s, m, start, |c| {
             if c.end < best.1 {
-                return;
+                // A numeric town suffix can also be the start of a parcel
+                // number. A longer match splitting the digit run cannot
+                // disambiguate it, even if only one parcel is registered.
+                let split =
+                    c.t.and_then(|t| self.flags.get(t as usize))
+                        .is_some_and(|f| f & 1 == 0)
+                        && s.rest(best.1).starts_with(|ch: char| ch.is_ascii_digit())
+                        && s.text
+                            .get(c.end..best.1)
+                            .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()));
+                if !split {
+                    return;
+                }
             }
             if !out
                 .iter()

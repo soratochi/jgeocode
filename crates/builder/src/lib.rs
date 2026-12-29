@@ -1,3 +1,5 @@
+mod stream;
+use stream::{Column, Section};
 mod multi;
 mod spatial;
 mod tree;
@@ -104,6 +106,7 @@ impl Deltas {
         q: Option<CoordE7>,
         scale: i32,
         overflow: &mut Vec<CoordE7>,
+        offset: usize,
     ) -> Result<()> {
         let delta = p.zip(q).and_then(|(p, q)| {
             let a = q.lat_e7.checked_sub(p.lat_e7)?;
@@ -121,7 +124,7 @@ impl Deltas {
             (None, _) => (0, 0, 0),
             (_, Some((a, b))) => (a, b, src),
             (Some(q), None) => {
-                let i = u32::try_from(overflow.len())?;
+                let i = u32::try_from(offset + overflow.len())?;
                 overflow.push(q);
                 (i as i16, (i >> 16) as i16, src | FLAG_COORD_OVERFLOW)
             }
@@ -337,7 +340,26 @@ pub fn build_profile(
     lite: bool,
     external: Option<&dyn SpatialValidator>,
 ) -> Result<Build> {
-    let dir = dir.as_ref();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut result = produce(dir.as_ref(), lite, external, &mut bytes)?;
+    result.bytes = bytes.into_inner();
+    Ok(result)
+}
+
+/// Stream a dictionary into a new, empty seekable destination.
+/// The caller owns the destination and must discard it on failure.
+pub fn build_to(dir: &Path, lite: bool, out: impl std::io::Write + std::io::Seek) -> Result<Build> {
+    produce(dir, lite, None, out)
+}
+
+fn produce(
+    dir: &Path,
+    lite: bool,
+    external: Option<&dyn SpatialValidator>,
+    out: impl std::io::Write + std::io::Seek,
+) -> Result<Build> {
+    let scratch = multi::Scratch::create()?;
+    let tmp = &scratch.0;
     let raw_source = fs::read(dir.join("source.json"))?;
     let mut source: Value = serde_json::from_slice(
         raw_source
@@ -351,7 +373,7 @@ pub fn build_profile(
     }
     let snapshot = source["snapshot"].as_u64().ok_or("snapshot")?.try_into()?;
     let started = std::time::Instant::now();
-    let mut tree = tree::Tree::default();
+    let mut tree = tree::Tree::new(tmp)?;
     let mut input = source
         .get("files")
         .map(|_| multi::Input::new(dir, &source, snapshot, None))
@@ -364,10 +386,38 @@ pub fn build_profile(
     if lite && geo.is_none() {
         return Err("lite requires boundary.geojson".into());
     }
-    let validator = external.or(geo.as_ref().map(|g| g as &dyn SpatialValidator));
-    if let Some(i) = input.as_mut() {
-        i.validator = validator;
+    let has_geo = geo.is_some();
+    let mut legacy_rows = if input.is_none() {
+        legacy(dir, &mut source)?
+    } else {
+        vec![]
+    };
+    let mut spatial_sections = vec![];
+    let mut spatial_stats = Value::Null;
+    if let Some(land) = geo {
+        let mut ids = if input.is_some() {
+            codes.clone()
+        } else {
+            legacy_rows.iter().map(|r| r.lg_code).collect()
+        };
+        ids.dedup();
+        let grid = land.grid(&ids, lite)?;
+        drop(land);
+        spatial_stats = grid.stats();
+        for (k, v) in grid.sections()? {
+            spatial_sections.push(Section::save(tmp, k, &v)?);
+        }
+        if let Some(i) = input.as_mut() {
+            i.grid = Some(spatial::Lookup::new(tmp, grid, ids)?);
+        }
+        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
+            eprintln!("grid complete {:?}", started.elapsed());
+        }
     }
+    if let Some(i) = input.as_mut() {
+        i.validator = external;
+    }
+    let polygon = input.is_some() && (has_geo || external.is_some());
     let mut metrics = multi::Stats::default();
     let mut records = 0;
     let mut prefs = std::collections::BTreeSet::new();
@@ -387,6 +437,14 @@ pub fn build_profile(
         Deltas::default(),
     );
     let mut overflow = vec![];
+    let mut bc = (0..5)
+        .map(|i| Column::new(tmp, &format!("block{i}")))
+        .collect::<Result<Vec<_>>>()?;
+    let mut rc = (0..4)
+        .map(|i| Column::new(tmp, &format!("house{i}")))
+        .collect::<Result<Vec<_>>>()?;
+    let mut oc = Column::new(tmp, "overflow")?;
+    let (mut block_supplements, mut missing_blocks, mut missing_houses) = (0usize, 0usize, 0usize);
     let mut chomes = vec![];
     let mut collisions = 0;
     let mut aliases = 0;
@@ -394,7 +452,7 @@ pub fn build_profile(
         let rows = if let Some(input) = &mut input {
             input.batch(code)?
         } else {
-            legacy(dir, &mut source)?
+            std::mem::take(&mut legacy_rows)
         };
         records += rows
             .iter()
@@ -418,7 +476,7 @@ pub fn build_profile(
             names.push(pool.span(&format!("{}{}{}{}", r.pref, r.county, r.city, r.ward), mf)?);
             let mut points = vec![];
             let mut add = |p: Option<CoordE7>, id: usize, level: u8, src: u8, same: bool| {
-                if geo.is_some() && !lite {
+                if has_geo && !lite {
                     if let Some(p) = p {
                         points.push(RevPoint {
                             lat_e7: p.lat_e7,
@@ -474,6 +532,7 @@ pub fn build_profile(
                         .town
                         .strip_prefix("大字")
                         .or_else(|| r.town.strip_prefix('字'))
+                        .filter(|short| !short.is_empty())
                     {
                         tk.add(short.into(), 0, post(IS_ALIAS | OAZA_OMITTED))
                     }
@@ -539,13 +598,13 @@ pub fn build_profile(
                     let point = coord(b.block_lat, b.block_lon)?;
                     add(
                         point,
-                        bk.len(),
+                        bc[0].count + bk.len(),
                         4,
                         if b.block_isj { 4 } else { 2 },
                         b.block_same,
                     );
                     bk.push((u64::from(b.block) << 16) | u64::from(b.branch));
-                    bd.push(base, point, 10, &mut overflow)?;
+                    bd.push(base, point, 10, &mut overflow, oc.count)?;
                     if b.block_isj {
                         let f = bd.flags.last_mut().unwrap();
                         *f = 8 | (*f & FLAG_COORD_OVERFLOW);
@@ -569,7 +628,7 @@ pub fn build_profile(
                                 return Err("rsdt out of range".into());
                             }
                             let key = (n << 12) | sub;
-                            if rk.len() > *addresses.last().unwrap() as usize
+                            if (rc[0].count + rk.len()) > *addresses.last().unwrap() as usize
                                 && rk.last() == Some(&key)
                             {
                                 return Err("duplicate rsdt".into());
@@ -579,13 +638,13 @@ pub fn build_profile(
                                 .map(|(a, b)| coord(Some(a), Some(b)))
                                 .transpose()?
                                 .flatten();
-                            add(q, rk.len() - 1, 5, 1, same);
-                            rd.push(point, q, 1, &mut overflow)?;
+                            add(q, (rc[0].count + rk.len()) - 1, 5, 1, same);
+                            rd.push(point, q, 1, &mut overflow, oc.count)?;
                         }
                     }
-                    addresses.push(rk.len().try_into()?);
+                    addresses.push((rc[0].count + rk.len()).try_into()?);
                 }
-                blocks.push(bk.len().try_into()?);
+                blocks.push((bc[0].count + bk.len()).try_into()?);
             }
             for ((key, f), mut entries) in stems {
                 entries.sort_by_key(|e| e.chome_num);
@@ -643,6 +702,23 @@ pub fn build_profile(
                         .unwrap_or_default(),
                 )
             }
+            block_supplements += bd.flags.iter().filter(|&&x| x & 14 == 8).count();
+            missing_blocks += bd.flags.iter().filter(|&&x| x & 14 == 0).count();
+            missing_houses += rd.flags.iter().filter(|&&x| x & 14 == 0).count();
+            bc[0].append(&std::mem::take(&mut bk))?;
+            bc[1].append(&bd.lat)?;
+            bc[2].append(&bd.lon)?;
+            bc[3].append(&bd.flags)?;
+            bd = Deltas::default();
+            // Keep the trailing sentinel for the next municipality.
+            bc[4].append(&addresses[..addresses.len() - 1])?;
+            addresses = vec![*addresses.last().ok_or("missing CSR sentinel")?];
+            rc[0].append(&std::mem::take(&mut rk))?;
+            rc[1].append(&rd.lat)?;
+            rc[2].append(&rd.lon)?;
+            rc[3].append(&rd.flags)?;
+            rd = Deltas::default();
+            oc.append(&std::mem::take(&mut overflow))?;
             tree.pack(points)?;
             roots.push(tt.insert(tk)?);
             empty.push(missing);
@@ -652,34 +728,25 @@ pub fn build_profile(
     if lg.is_empty() {
         return Err("no active towns".into());
     }
-    let polygon = validator.is_some() && input.is_some();
+    bc[4].append(&addresses)?;
     let (metrics, quarantine) = input.map_or((metrics, vec![]), |x| (x.stats, x.quarantine));
     let multi = mk.0.values().filter(|(_, v)| v.len() > 1).count();
     mt.insert(mk)?;
-    let supplements = flags
-        .iter()
-        .chain(&bd.flags)
-        .filter(|&&x| x & 14 == 8)
-        .count();
-    let missing = flags
-        .iter()
-        .chain(&bd.flags)
-        .chain(&rd.flags)
-        .filter(|&&x| x & 14 == 0)
-        .count();
+    let supplements = flags.iter().filter(|&&x| x & 14 == 8).count() + block_supplements;
+    let missing = flags.iter().filter(|&&x| x & 14 == 0).count() + missing_blocks + missing_houses;
     let mut stats = json!({
     "municipalities":lg.len(),
     "towns":ids.len(),
-    "blocks":bk.len(),
-    "rsdt":rk.len(),
+    "blocks":bc[0].count,
+    "rsdt":rc[0].count,
     "records":records,
     "missing_coords":missing,
     "abr_missing":missing+supplements,
     "isj_supplements":supplements,
     "isj_town_supplements":flags.iter().filter(|&&x| x & 14 == 8).count(),
-    "isj_block_supplements":bd.flags.iter().filter(|&&x| x & 14 == 8).count(),
+    "isj_block_supplements":block_supplements,
     "abr_missing_towns":flags.iter().filter(|&&x| matches!(x & 14, 0 | 8)).count(),
-    "abr_missing_blocks":bd.flags.iter().filter(|&&x| matches!(x & 14, 0 | 8)).count(),
+    "abr_missing_blocks":missing_blocks+block_supplements,
     "quarantined":quarantine.len(),
     "polygon_checked":polygon,
     "multi_muni_keys":multi,
@@ -692,7 +759,7 @@ pub fn build_profile(
         .extend(serde_json::to_value(metrics)?.as_object().unwrap().clone());
     let meta = json!({"profile":if lite{"Lite"}else{"Standard-Raw"},"source":source,"stats":stats});
     use SectionKind::*;
-    let mut sections = vec![
+    let small = vec![
         (Metadata, serde_json::to_vec(&meta)?),
         (StringPool, pool.v),
         (TrieMuni, mt.finish()?),
@@ -722,24 +789,15 @@ pub fn build_profile(
                 col(&blocks),
             ])?,
         ),
-        (
-            BlockSoA,
-            compound(&[
-                col(&bk),
-                col(&bd.lat),
-                col(&bd.lon),
-                col(&bd.flags),
-                col(&addresses),
-            ])?,
-        ),
-        (
-            RsdtSoA,
-            compound(&[col(&rk), col(&rd.lat), col(&rd.lon), col(&rd.flags)])?,
-        ),
-        (CoordOverflow, col(&overflow).1.to_vec()),
     ];
-    if lite {
-        sections.retain(|(kind, _)| !matches!(kind, BlockSoA | RsdtSoA | CoordOverflow));
+    let mut sections = vec![];
+    for (kind, bytes) in small {
+        sections.push(Section::save(tmp, kind, &bytes)?);
+    }
+    if !lite {
+        sections.push(Section::grouped(BlockSoA, bc)?);
+        sections.push(Section::grouped(RsdtSoA, rc)?);
+        sections.push(Section::raw(CoordOverflow, oc));
     }
     let mut audit = meta;
     let mut profile_flags = (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits();
@@ -749,13 +807,9 @@ pub fn build_profile(
     if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
         eprintln!("tables {:?}", started.elapsed());
     }
-    if let Some(land) = geo {
+    if has_geo {
         profile_flags |= ProfileFlags::HAS_REV.bits();
-        let grid = land.grid(&lg, lite)?;
-        if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
-            eprintln!("grid complete {:?}", started.elapsed());
-        }
-        audit["spatial"] = grid.stats();
+        audit["spatial"] = spatial_stats;
         audit["spatial"]["coincident_points"] = json!(
             tree.duplicates as u64
                 + audit["stats"]["merged_same_coord"]
@@ -763,12 +817,12 @@ pub fn build_profile(
                     .unwrap_or_default()
         );
         audit["spatial"]["polygon_checked"] = json!(polygon);
-        sections.append(&mut grid.sections()?);
+        sections.append(&mut spatial_sections);
         if !lite {
-            sections.push((RevPoints, tree.section()?))
+            sections.push(tree.section(tmp)?)
         }
     }
-    let mut bytes = vec![0; 64 + 32 * sections.len()];
+
     let h = FileHeader {
         section_count: sections.len() as u16,
         profile_flags,
@@ -785,26 +839,9 @@ pub fn build_profile(
             .unwrap_or_default(),
         ..FileHeader::zeroed()
     };
-    for (i, (kind, v)) in sections.into_iter().enumerate() {
-        align(&mut bytes);
-        let n = v.len() as u64;
-        let e = SectionEntry {
-            section_id: kind as u16,
-            align_pow2: 6,
-            offset: bytes.len() as u64,
-            stored_len: n,
-            raw_len: n,
-            ..SectionEntry::zeroed()
-        };
-        let off = 64 + i * 32;
-        bytes[off..off + 32].copy_from_slice(bytemuck::bytes_of(&e));
-        bytes.extend(v);
-        audit["section_bytes"][format!("{kind:?}")] = json!(n);
-    }
-    seal(&mut bytes, h)?;
-    audit["total_bytes"] = json!(bytes.len());
+    stream::emit(out, h, sections, &mut audit)?;
     Ok(Build {
-        bytes,
+        bytes: vec![],
         audit,
         quarantine,
     })

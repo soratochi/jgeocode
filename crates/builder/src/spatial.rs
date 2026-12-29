@@ -450,22 +450,35 @@ impl Land {
                 jobs.push((i.try_into()?, true, margin))
             }
         }
-        for batch in jobs.chunks(16) {
-            let maps: Vec<_> = batch
+        // Row-major bands bound the lifetime of clipped pieces. Indexed
+        // parallel collection preserves the land/margin and municipality order.
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .filter_map(|(m, margin, g)| Some((m, margin, g, g.bounding_rect()?)))
+            .collect();
+        for start in (0..L1_ROWS).step_by(12) {
+            let end = (start + 12).min(L1_ROWS);
+            let band = start as i64..end as i64;
+            let row = |y: f64| ((y * 1e7).round() as i64 - LAT_MIN_E7 as i64) / L1_STEP_E7 as i64;
+            let active: Vec<_> = jobs
+                .iter()
+                .filter(|(_, _, _, b)| row(b.max().y) >= band.start && row(b.min().y) < band.end)
+                .collect();
+            let maps: Vec<_> = active
                 .par_iter()
-                .map(|&(m, margin, shape)| {
+                .map(|&&(m, margin, shape, _)| {
                     let mut local = Grid::default();
-                    local.add(m, margin, shape).map_err(|e| e.to_string())?;
-                    Ok::<_, String>(local.pieces)
+                    local.add(m, margin, shape, band.clone());
+                    local.pieces
                 })
                 .collect();
             for map in maps {
-                for (key, values) in map? {
+                for (key, values) in map {
                     grid.pieces.entry(key).or_default().extend(values)
                 }
             }
+            grid.finish()?;
         }
-        grid.finish()?;
         Ok(grid)
     }
 }
@@ -654,24 +667,31 @@ pub struct Grid {
     pieces: BTreeMap<usize, Vec<Piece>>,
 }
 impl Grid {
-    fn add(&mut self, m: u16, margin: bool, shape: &Shape) -> Result<()> {
-        for p in shape.orient(Direction::Default) {
+    fn add(&mut self, m: u16, margin: bool, shape: &Shape, band: std::ops::Range<i64>) {
+        for poly in shape {
             let snap = |c: &Coord| {
                 (
                     ((c.x * 1e7).round() as i64 - LON_MIN_E7 as i64),
                     ((c.y * 1e7).round() as i64 - LAT_MIN_E7 as i64),
                 )
             };
+            let Some(b) = poly.bounding_rect() else {
+                continue;
+            };
+            let (x0, y0) = snap(&b.min());
+            let (x1, y1) = snap(&b.max());
+            let step = i64::from(L1_STEP_E7);
+            let first = (y0.max(0) / step).max(band.start);
+            let last = ((y1 - 1) / step).min(band.end - 1);
+            if first > last {
+                continue;
+            }
+            let p = poly.orient(Direction::Default);
             let rings: Rings = std::iter::once(p.exterior())
                 .chain(p.interiors())
                 .map(|r| r.0.iter().map(snap).collect())
                 .collect();
-            let Some(b) = p.bounding_rect() else { continue };
-            let (x0, y0) = snap(&b.min());
-            let (x1, y1) = snap(&b.max());
-            let step = i64::from(L1_STEP_E7);
-
-            for row in y0.max(0) / step..=(y1 - 1).min(L1_ROWS as i64 * step - 1) / step {
+            for row in first..=last {
                 for col in x0.max(0) / step..=(x1 - 1).min(L1_COLS as i64 * step - 1) / step {
                     let block = row as usize * L1_COLS + col as usize;
                     let (local, sum) = slice(&rings, col * step, row * step, step);
@@ -692,7 +712,6 @@ impl Grid {
                 }
             }
         }
-        Ok(())
     }
     fn cell(&mut self, key: usize) -> Result<u32> {
         let Some(mut parts) = self.pieces.remove(&key) else {
@@ -838,4 +857,101 @@ fn neighbouring_land_is_mask_only() {
     assert_eq!(land.areas.len(), 1);
     assert!(!land.contains(141011, 35.005, 139.01015));
     assert!(land.contains(141011, 35.005, 138.99985));
+}
+
+// Only the small two-level index is resident during the address join.
+// Read cell geometry from the finished section, never from the original Land.
+pub(super) struct Lookup {
+    codes: Vec<u32>,
+    l1: Vec<u32>,
+    l2: Vec<u32>,
+    geometry: std::io::BufReader<fs::File>,
+    header: SubHeader,
+}
+impl Lookup {
+    pub fn new(dir: &Path, grid: Grid, codes: Vec<u32>) -> Result<Self> {
+        use std::io::Read;
+        let mut geometry = std::io::BufReader::new(fs::File::open(dir.join("BoundaryGeom"))?);
+        let mut header = SubHeader::zeroed();
+        geometry.read_exact(bytemuck::bytes_of_mut(&mut header))?;
+        Ok(Self {
+            codes,
+            l1: grid.l1,
+            l2: grid.l2,
+            geometry,
+            header,
+        })
+    }
+    fn read<T: Pod>(&mut self, col: usize, index: u32) -> Result<T> {
+        use std::io::{Read, Seek, SeekFrom};
+        if index >= self.header.counts[col] {
+            return Err("geometry index out of range".into());
+        }
+        let offset = self.header.offsets[col] as u64 + index as u64 * size_of::<T>() as u64;
+        self.geometry.seek(SeekFrom::Start(offset))?;
+        let mut value = T::zeroed();
+        self.geometry
+            .read_exact(bytemuck::bytes_of_mut(&mut value))?;
+        Ok(value)
+    }
+    pub fn contains(&mut self, code: u32, lat: f64, lon: f64) -> Result<bool> {
+        let x = (lon * 1e7).round() as i32 - LON_MIN_E7;
+        let y = (lat * 1e7).round() as i32 - LAT_MIN_E7;
+        if !(0..LON_MAX_E7 - LON_MIN_E7).contains(&x) || !(0..LAT_MAX_E7 - LAT_MIN_E7).contains(&y)
+        {
+            return Ok(false);
+        }
+        let m = self
+            .codes
+            .binary_search(&code)
+            .map_err(|_| "unknown municipality")?;
+        let mut tag = self.l1[(y / L1_STEP_E7) as usize * L1_COLS + (x / L1_STEP_E7) as usize];
+        if tag & TAG_MASK == TAG_MIXED {
+            tag = self.l2[(tag & !TAG_MASK) as usize * 256
+                + ((y / L2_STEP_E7 % 16) * 16 + x / L2_STEP_E7 % 16) as usize];
+        }
+        if tag & TAG_MASK != TAG_MIXED {
+            return Ok(tag & TAG_MASK == TAG_INLAND && tag as u16 as usize == m);
+        }
+        let cell: BoundaryCellHeader = self.read(0, tag & !TAG_MASK)?;
+        let (x, y) = ((x % L2_STEP_E7) as i64, (y % L2_STEP_E7) as i64);
+        'poly: for i in 0..cell.poly_count {
+            let p: BoundaryPolyHeader = self.read(1, cell.poly_offset + i as u32)?;
+            if p.muni_idx as usize != m {
+                continue;
+            }
+            for j in 0..p.ring_count {
+                let r: BoundaryRing = self.read(2, p.ring_offset + j as u32)?;
+                let mut inside = false;
+                let mut a: VertexI16 = self.read(3, r.vertex_offset + r.vertex_count as u32 - 1)?;
+                for k in 0..r.vertex_count {
+                    let b: VertexI16 = self.read(3, r.vertex_offset + k as u32)?;
+                    let (ax, ay, bx, by) = (
+                        a.dx_e7 as i64,
+                        a.dy_e7 as i64,
+                        b.dx_e7 as i64,
+                        b.dy_e7 as i64,
+                    );
+                    let cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+                    if cross == 0
+                        && (ax.min(bx)..=ax.max(bx)).contains(&x)
+                        && (ay.min(by)..=ay.max(by)).contains(&y)
+                    {
+                        return Ok(true);
+                    }
+                    if (ay > y) != (by > y) && (cross > 0) == (by > ay) {
+                        inside = !inside
+                    }
+                    a = b;
+                }
+                if inside == (r.is_hole != 0) {
+                    continue 'poly;
+                }
+            }
+            if p.ring_count != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }

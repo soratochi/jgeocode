@@ -60,6 +60,45 @@ fn hit<'a>(d: &Dict<'_>, s: &'a str) -> ResolvedAddress<'a> {
     a
 }
 #[test]
+fn parcel_digits_can_overlap_a_town_suffix() {
+    let mut f = Fixture::new("digits");
+    f.towns("131016,0000001,試験３,,,0\n131016,0000002,試験３５,,,0");
+    f.file(
+        "mt_parcel",
+        "lg_code,machiaza_id,prc_id,prc_num1\n131016,0000002,P1,7",
+    );
+    let built = f.run(vec![base()], 0);
+    let d = Dict::open_verified(&built.bytes).unwrap();
+    let GeocodeStatus::Ambiguous(a) = d.try_forward("千代田区試験３57番地").unwrap().status
+    else {
+        panic!()
+    };
+    assert_eq!(a.total_candidate_count, 2);
+    for id in [1, 2] {
+        assert!(
+            a.candidates
+                .iter()
+                .any(|c| c.resolved.machiaza_id == Some(MachiazaId(id)))
+        );
+    }
+    assert_eq!(hit(&d, "千代田区試験３５").machiaza_id, Some(MachiazaId(2)));
+    assert_eq!(
+        hit(&d, "千代田区試験３ 57番地").machiaza_id,
+        Some(MachiazaId(1))
+    );
+}
+#[test]
+fn standalone_town_prefix_keeps_its_name() {
+    let mut f = Fixture::new("prefix");
+    f.towns("131016,0000001,大字,,,1\n131016,0000002,字,,,1");
+    let built = f.run(vec![base()], 0);
+    let d = Dict::open_verified(&built.bytes).unwrap();
+    for (name, id) in [("千代田区大字", 1), ("千代田区字", 2)] {
+        assert_eq!(hit(&d, name).machiaza_id, Some(MachiazaId(id)));
+    }
+    assert_eq!(hit(&d, "千代田区").match_level, MatchLevel::Municipality);
+}
+#[test]
 fn overlapping_l1_and_empty_municipality() {
     let mut f = Fixture::new("grid");
     f.towns("131016,0000001,本町,,,1");
