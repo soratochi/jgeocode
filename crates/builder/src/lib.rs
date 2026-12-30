@@ -341,7 +341,7 @@ pub fn build_profile(
     external: Option<&dyn SpatialValidator>,
 ) -> Result<Build> {
     let mut bytes = std::io::Cursor::new(Vec::new());
-    let mut result = produce(dir.as_ref(), lite, external, &mut bytes)?;
+    let mut result = produce(dir.as_ref(), lite, external, &mut bytes, None)?;
     result.bytes = bytes.into_inner();
     Ok(result)
 }
@@ -349,14 +349,24 @@ pub fn build_profile(
 /// Stream a dictionary into a new, empty seekable destination.
 /// The caller owns the destination and must discard it on failure.
 pub fn build_to(dir: &Path, lite: bool, out: impl std::io::Write + std::io::Seek) -> Result<Build> {
-    produce(dir, lite, None, out)
+    produce(dir, lite, None, out, None)
 }
 
-fn produce(
+/// As build_to, but stream the quarantine JSONL instead of retaining it in memory.
+pub fn build_with_log(
     dir: &Path,
     lite: bool,
-    external: Option<&dyn SpatialValidator>,
     out: impl std::io::Write + std::io::Seek,
+    log: &mut dyn std::io::Write,
+) -> Result<Build> {
+    produce(dir, lite, None, out, Some(log))
+}
+fn produce<'a>(
+    dir: &Path,
+    lite: bool,
+    external: Option<&'a dyn SpatialValidator>,
+    out: impl std::io::Write + std::io::Seek,
+    log: Option<&'a mut dyn std::io::Write>,
 ) -> Result<Build> {
     let scratch = multi::Scratch::create()?;
     let tmp = &scratch.0;
@@ -416,6 +426,7 @@ fn produce(
     }
     if let Some(i) = input.as_mut() {
         i.validator = external;
+        i.log = log;
     }
     let polygon = input.is_some() && (has_geo || external.is_some());
     let mut metrics = multi::Stats::default();
@@ -747,7 +758,7 @@ fn produce(
     "isj_block_supplements":block_supplements,
     "abr_missing_towns":flags.iter().filter(|&&x| matches!(x & 14, 0 | 8)).count(),
     "abr_missing_blocks":missing_blocks+block_supplements,
-    "quarantined":quarantine.len(),
+    "quarantined":metrics.quarantine_reasons.values().sum::<u64>(),
     "polygon_checked":polygon,
     "multi_muni_keys":multi,
     "chome_collisions":collisions,
@@ -756,7 +767,7 @@ fn produce(
     stats
         .as_object_mut()
         .unwrap()
-        .extend(serde_json::to_value(metrics)?.as_object().unwrap().clone());
+        .extend(serde_json::to_value(&metrics)?.as_object().unwrap().clone());
     let meta = json!({"profile":if lite{"Lite"}else{"Standard-Raw"},"source":source,"stats":stats});
     use SectionKind::*;
     let small = vec![
@@ -800,6 +811,15 @@ fn produce(
         sections.push(Section::raw(CoordOverflow, oc));
     }
     let mut audit = meta;
+    let mut outside_muni = BTreeMap::<u32, u64>::new();
+    for (&(lg, _), &n) in &metrics.outside {
+        *outside_muni.entry(lg).or_default() += n;
+    }
+    let mut ranked: Vec<_> = metrics.outside.into_iter().collect();
+    ranked.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    ranked.truncate(50);
+    audit["abr_outside_top_towns"] = json!(ranked);
+    audit["abr_outside_by_muni"] = json!(outside_muni);
     let mut profile_flags = (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits();
     if lite {
         profile_flags = 0;
@@ -820,6 +840,25 @@ fn produce(
         sections.append(&mut spatial_sections);
         if !lite {
             sections.push(tree.section(tmp)?)
+        } else {
+            let mut offsets = vec![0u32];
+            let mut local = Vec::new();
+            for pair in towns.windows(2) {
+                let start = pair[0] as usize;
+                let mut rows: Vec<_> = (start..pair[1] as usize)
+                    .filter(|&i| flags[i] & 14 != 0)
+                    .collect();
+                rows.sort_unstable_by_key(|&i| (lat[i], lon[i], i));
+                local.extend(rows.into_iter().map(|i| (i - start) as u32));
+                offsets.push(local.len().try_into()?);
+            }
+            let bytes = if towns.windows(2).any(|w| w[1] - w[0] > 65536) {
+                compound(&[col(&offsets), col(&local)])?
+            } else {
+                let small: Vec<u16> = local.into_iter().map(|i| i as u16).collect();
+                compound(&[col(&offsets), col(&small)])?
+            };
+            sections.push(Section::save(tmp, TownLatIndex, &bytes)?);
         }
     }
 

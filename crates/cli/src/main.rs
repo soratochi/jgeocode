@@ -1,9 +1,13 @@
 mod bench;
+mod pack;
+mod transform;
 use jgeocode_core::*;
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "jgeocode — オフライン日本住所検索
+  pack <input.jagc> <output.jagcp> [--level 3|9|19] [--threads N] [--json]
+  unpack <input.jagcp> <output.jagc> [--threads N] [--verify] [--json]
   build [--profile lite|standard] <source-dir> <file.jagc>
   bench [--mode reverse|forward] [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
   forward [--verify] [--json] <file.jagc> <address>
@@ -46,9 +50,9 @@ fn output(r: &GeocodeResult) -> Value {
 // sequential checksum. Bound the CLI process only, after all ETL buffers have
 // been released. The mapping stays intact; clean pages can be read again.
 #[cfg(all(windows, target_pointer_width = "64"))]
-fn bound_verification(file: &fs::File) -> Result<()> {
+fn bound_verification(file: &fs::File, limit: usize) -> Result<()> {
     use std::ffi::c_void;
-    const LIMIT: usize = 3 << 30;
+
     const HARD_MAX: u32 = 4;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -60,10 +64,10 @@ fn bound_verification(file: &fs::File) -> Result<()> {
             flags: u32,
         ) -> i32;
     }
-    if file.metadata()?.len() > LIMIT as u64 {
+    if file.metadata()?.len() > limit as u64 {
         // SAFETY: GetCurrentProcess provides a valid pseudo-handle for this
         // one-shot command. The quota takes sizes by value and no buffers.
-        if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1 << 20, LIMIT, HARD_MAX) } == 0
+        if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1 << 20, limit, HARD_MAX) } == 0
         {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -87,10 +91,17 @@ fn build_checked(path: &Path, lite: bool, out: &Path) -> Result<jgeocode_builder
     let handle = options.create_new(true).read(true).write(true).open(&tmp)?;
     let pending = Pending(tmp);
     let file = handle;
-    let result = jgeocode_builder::build_to(path, lite, &file)?;
+    use std::io::Write;
+    let log_path = out.with_extension(format!("quarantine.{}.part", std::process::id()));
+    let log_file = fs::File::create_new(&log_path)?;
+    let staged_log = Pending(log_path);
+    let mut log = std::io::BufWriter::new(log_file);
+    let result = jgeocode_builder::build_with_log(path, lite, &file, &mut log)?;
+    log.flush()?;
+    drop(log);
     {
         #[cfg(all(windows, target_pointer_width = "64"))]
-        bound_verification(&file)?;
+        bound_verification(&file, 3 << 30)?;
         // SAFETY: this fresh private file has a single writer. All buffered
         // writes have finished and the mapping is dropped before publication.
         let bytes = unsafe { memmap2::Mmap::map(&file)? };
@@ -98,6 +109,9 @@ fn build_checked(path: &Path, lite: bool, out: &Path) -> Result<jgeocode_builder
     }
     drop(file);
     fs::rename(&pending.0, out)?;
+    if result.audit["source"].get("files").is_some() {
+        fs::rename(&staged_log.0, out.with_file_name("quarantine_coords.jsonl"))?;
+    }
     Ok(result)
 }
 fn run() -> Result<()> {
@@ -105,6 +119,8 @@ fn run() -> Result<()> {
     let cmd = args.next().ok_or("コマンドを指定してください")?;
     let mut rest: Vec<_> = args.collect();
     let commands = [
+        "pack",
+        "unpack",
         "bench",
         "build",
         "forward",
@@ -124,11 +140,15 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let expected = match cmd.as_str() {
-        "bench" | "build" | "forward" => 2,
+        "bench" | "build" | "forward" | "pack" | "unpack" => 2,
         "reverse" => 3,
         "verify" | "attribution" => 1,
         _ => return Err(format!("unknown command {cmd}").into()),
     };
+    let mut level = 9;
+    let mut threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6);
     let mut verify = cmd == "verify";
     let mut as_json = false;
     let mut options = ReverseOptions::default();
@@ -146,6 +166,21 @@ fn run() -> Result<()> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match (cmd.as_str(), flag) {
+            ("pack", "--level") => {
+                level = match value()?.as_str() {
+                    "3" => 3,
+                    "9" => 9,
+                    "19" => 19,
+                    _ => return Err("invalid --level (3, 9, 19)".into()),
+                };
+            }
+            ("pack" | "unpack", "--threads") => {
+                threads = value()?
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=8).contains(v))
+                    .ok_or("invalid --threads (1..8)")?;
+            }
             ("build", "--profile") => {
                 lite = match value()?.as_str() {
                     "lite" => true,
@@ -169,8 +204,12 @@ fn run() -> Result<()> {
             ("reverse", "--strict-radius") if inline.is_none() => {
                 options.allow_municipality_only = false
             }
-            ("reverse" | "forward" | "bench", "--json") if inline.is_none() => as_json = true,
-            ("reverse" | "forward" | "bench" | "attribution", "--verify") if inline.is_none() => {
+            ("pack" | "unpack" | "reverse" | "forward" | "bench", "--json") if inline.is_none() => {
+                as_json = true
+            }
+            ("unpack" | "reverse" | "forward" | "bench" | "attribution", "--verify")
+                if inline.is_none() =>
+            {
                 verify = true
             }
             (_, "--") => {
@@ -187,6 +226,16 @@ fn run() -> Result<()> {
         return Err(format!("{cmd}: invalid argument count {}", rest.len()).into());
     }
     let path = Path::new(&rest[0]);
+    if matches!(cmd.as_str(), "pack" | "unpack") {
+        return pack::run(
+            path,
+            Path::new(&rest[1]),
+            (cmd == "pack").then_some(level),
+            threads,
+            verify,
+            as_json,
+        );
+    }
     if cmd == "build" {
         let out = Path::new(&rest[1]);
         if out.extension().and_then(|x| x.to_str()) != Some("jagc") {
@@ -208,17 +257,6 @@ fn run() -> Result<()> {
         }
         let mut result = build_checked(path, lite, out)?;
         result.audit["smoke"] = json!({"verified":true});
-        if result.audit["source"].get("files").is_some() {
-            use std::io::Write;
-            let mut log = std::io::BufWriter::new(fs::File::create(
-                out.with_file_name("quarantine_coords.jsonl"),
-            )?);
-            for item in result.quarantine {
-                writeln!(log, "{item}")?
-            }
-            log.flush()?;
-        }
-
         fs::write(
             out.with_file_name("build_audit.json"),
             serde_json::to_vec_pretty(&result.audit)?,
@@ -243,7 +281,7 @@ fn run() -> Result<()> {
             return Err("empty dictionary".into());
         }
         if verify {
-            bound_verification(&file)?;
+            bound_verification(&file, 3 << 30)?;
         }
         // SAFETY: FILE_SHARE_READ excludes writers and deletion for the
         // lifetime of the read-only mapping. The mapping keeps the file open.

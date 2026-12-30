@@ -20,6 +20,15 @@ pub trait SpatialValidator {
 }
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
+    pub abr_outside_muni_town: u64,
+    pub abr_outside_muni_block: u64,
+    pub abr_outside_muni_parcel: u64,
+    pub abr_outside_muni_rsdt: u64,
+    isj_supplements_no_abr_ref: u64,
+    isj_supplements_town_rep_only: u64,
+    isj_supplements_rep_fallback: u64,
+    #[serde(skip)]
+    pub outside: BTreeMap<(u32, u32), u64>,
     omitted_parcel_ids: u64,
     omitted_parcel_rows: u64,
     ambiguous_position_ids: u64,
@@ -39,7 +48,7 @@ pub(super) struct Stats {
     isj_existing: u64,
     isj_deleted: u64,
     unsupported_numbers: u64,
-    quarantine_reasons: BTreeMap<&'static str, u64>,
+    pub quarantine_reasons: BTreeMap<&'static str, u64>,
     non_numeric_parcels: u64,
     unsupported_parcels: u64,
     max_primary: u64,
@@ -176,6 +185,15 @@ struct Origin {
 }
 type Number = (u32, u16);
 type Point = (i32, i32);
+
+// Even populations use the midpoint rounded toward zero in E7 units.
+// Widen before adding two longitudes, which may overflow i32.
+fn median_e7(mut values: Vec<i32>) -> i32 {
+    values.sort_unstable();
+    let n = values.len();
+    ((i64::from(values[(n - 1) / 2]) + i64::from(values[n / 2])) / 2) as i32
+}
+
 type IsjCandidate = (Origin, String, String);
 type IsjKey = (String, Option<Number>, Option<bool>);
 #[derive(Serialize, Deserialize, Debug)]
@@ -241,6 +259,9 @@ pub(super) struct Input<'a> {
     pub quarantine: Vec<Value>,
     pub(super) grid: Option<spatial::Lookup>,
     pub(super) validator: Option<&'a dyn SpatialValidator>,
+    quarantine_outside: bool,
+    outside: BTreeSet<Point>,
+    pub log: Option<&'a mut dyn Write>,
     margin: f64,
 }
 fn chome(s: &str) -> Option<u16> {
@@ -436,6 +457,13 @@ impl<'a> Input<'a> {
             tmp: Scratch::create()?,
             stats: Stats::default(),
             quarantine: vec![],
+            outside: BTreeSet::new(),
+            log: None,
+            quarantine_outside: source
+                .get("quarantine_outside_abr_coords")
+                .map(|v| v.as_bool().ok_or("invalid quarantine_outside_abr_coords"))
+                .transpose()?
+                .unwrap_or(false),
             grid: None,
             validator,
             margin,
@@ -647,13 +675,31 @@ impl<'a> Input<'a> {
         self.cities.keys().copied().collect()
     }
 
+    fn reject(
+        &mut self,
+        lg: u32,
+        o: Origin,
+        a: &str,
+        b: &str,
+        reason: &'static str,
+    ) -> Result<Option<Point>> {
+        *self.stats.quarantine_reasons.entry(reason).or_default() += 1;
+        let src = &self.sources[o.file];
+        let row = json!({"kind":src.kind,"file":src.file,"line":o.line,"lg_code":format!("{lg:06}"),"lat":a,"lon":b,"reason":reason});
+        if let Some(w) = self.log.as_mut() {
+            writeln!(w, "{row}")?
+        } else {
+            self.quarantine.push(row)
+        }
+        Ok(None)
+    }
     fn point(
         &mut self,
         lg: u32,
         o: Origin,
         a: &str,
         b: &str,
-        bounds: Option<[f64; 4]>,
+        id: Option<&Id>,
     ) -> Result<Option<Point>> {
         if a.is_empty() || b.is_empty() {
             return Ok(None);
@@ -664,31 +710,37 @@ impl<'a> Input<'a> {
         }
         let lat = 20.0..=46.0;
         let lon = 122.0..=154.0;
-        let reason = if lat.contains(&x) && lon.contains(&y) {
-            "swapped"
-        } else if !lat.contains(&y) || !lon.contains(&x) {
-            "bbox"
-        } else if bounds.is_some_and(|[south, north, west, east]| {
-            let dy = self.margin / 111.;
-            let dx = dy / north.to_radians().cos();
-            y < south - dy || y > north + dy || x < west - dx || x > east + dx
-        }) {
-            "town_distance"
-        } else if self.sources[o.file].kind.starts_with("isj_")
-            && match (&self.validator, &mut self.grid) {
-                (Some(v), _) => !v.contains(lg, y, x),
-                (_, Some(g)) => !g.contains(lg, y, x)?,
-                _ => false,
-            }
-        {
-            "polygon"
-        } else {
-            return Ok(Some(((y * 1e7).round() as i32, (x * 1e7).round() as i32)));
+        if lat.contains(&x) && lon.contains(&y) {
+            return self.reject(lg, o, a, b, "swapped");
+        }
+        if !lat.contains(&y) || !lon.contains(&x) {
+            return self.reject(lg, o, a, b, "bbox");
+        }
+        let point = ((y * 1e7).round() as i32, (x * 1e7).round() as i32);
+        let inside = match (&self.validator, &mut self.grid) {
+            (Some(v), _) => v.contains(lg, y, x),
+            (_, Some(g)) => g.contains(lg, y, x)?,
+            _ => true,
         };
-        *self.stats.quarantine_reasons.entry(reason).or_default() += 1;
-        let src = &self.sources[o.file];
-        self.quarantine.push(json!({"kind":src.kind,"file":src.file,"line":o.line,"lg_code":format!("{lg:06}"),"lat":a,"lon":b,"reason":reason}));
-        Ok(None)
+        if !inside {
+            let Some(id) = id else {
+                return self.reject(lg, o, a, b, "polygon");
+            };
+            let (town, n) = match id {
+                Id::Town(t) => (t, &mut self.stats.abr_outside_muni_town),
+                Id::Block(t, ..) => (t, &mut self.stats.abr_outside_muni_block),
+                Id::Parcel(t, ..) => (t, &mut self.stats.abr_outside_muni_parcel),
+                Id::House(t, ..) => (t, &mut self.stats.abr_outside_muni_rsdt),
+            };
+            *n += 1;
+            *self.stats.outside.entry((lg, *town)).or_default() += 1;
+            self.outside.insert(point);
+            // Compare original positions for H-05 before dropping quarantined coordinates.
+            if self.quarantine_outside {
+                self.reject(lg, o, a, b, "abr_polygon")?;
+            }
+        }
+        Ok(Some(point))
     }
     fn read(&mut self, lg: u32) -> Result<Table> {
         let mut t = Table::default();
@@ -744,7 +796,7 @@ impl<'a> Input<'a> {
                     }
                 }
                 Record::Position(id, a, b) => {
-                    let p = self.point(lg, o, &a, &b, None)?;
+                    let p = self.point(lg, o, &a, &b, Some(&id))?;
                     if ambiguous.contains(&id) {
                         continue;
                     }
@@ -782,6 +834,7 @@ impl<'a> Input<'a> {
         Ok(t)
     }
     pub fn batch(&mut self, lg: u32) -> Result<Vec<Row>> {
+        self.outside.clear();
         let Table {
             masters,
             mut positions,
@@ -796,7 +849,10 @@ impl<'a> Input<'a> {
         let mut block_ids = BTreeMap::new();
         // Enum order places parents before children, regardless of file or CSV ordering.
         for (id, (o, attr)) in masters {
-            let p = positions.remove(&id).and_then(|x| x.1);
+            let p = positions
+                .remove(&id)
+                .and_then(|x| x.1)
+                .filter(|q| !self.quarantine_outside || !self.outside.contains(q));
             match (id, attr) {
                 (Id::Town(t), Attr::Town(stem, c, k, jukyo)) => {
                     let town = format!("{stem}{c}{k}");
@@ -916,7 +972,12 @@ impl<'a> Input<'a> {
             let name = keys.remove(&t).ok_or("missing structured key")?;
             let unique = names[&name] == 1 && !name.is_empty();
             let range = (t, (0, 0))..=(t, (u32::MAX, u16::MAX));
-            let mut bounds: Option<[f64; 4]> = None;
+            // Only original ABR positions may validate ISJ, never other supplements.
+            let rep = town
+                .lat_e7
+                .zip(town.lon_e7)
+                .filter(|p| !self.outside.contains(p));
+            let mut children = Vec::new();
             for (key, (_, p)) in blocks.range(range.clone()) {
                 for &(a, b) in p.iter().chain(
                     houses
@@ -925,29 +986,74 @@ impl<'a> Input<'a> {
                         .flatten()
                         .filter_map(|(_, (_, p))| p.as_ref()),
                 ) {
-                    let (y, x) = (a as f64 / 1e7, b as f64 / 1e7);
-                    let r = bounds.get_or_insert([y, y, x, x]);
-                    *r = [r[0].min(y), r[1].max(y), r[2].min(x), r[3].max(x)];
+                    if !self.outside.contains(&(a, b)) {
+                        children.push((a, b));
+                    }
                 }
             }
-            // Freeze bounds before supplementation. ISJ points cannot validate each other.
-            let mut supplement = |number: Option<Number>, missing: bool| -> Result<Option<Point>> {
-                let Some(items) = isj.remove(&(name.clone(), number, number.map(|_| town.jukyo)))
+            // Freeze unique, missing, in-polygon matches before assigning any
+            // coordinates. Neither collisions nor other towns can move the median.
+            let mut candidates = Vec::new();
+            let targets = std::iter::once((None, town.lat_e7.is_none())).chain(
+                blocks
+                    .range(range.clone())
+                    .map(|(k, (_, p))| (Some(k.1), p.is_none())),
+            );
+            for (number, missing) in targets {
+                let Some(mut items) =
+                    isj.remove(&(name.clone(), number, number.map(|_| town.jukyo)))
                 else {
-                    return Ok(None);
+                    continue;
                 };
                 if !unique || items.len() != 1 {
                     self.stats.isj_collisions += items.len() as u64;
-                    return Ok(None);
+                    continue;
                 }
                 if !missing {
                     self.stats.isj_existing += 1;
-                    return Ok(None);
+                    continue;
                 }
-                let (o, a, b) = items.first().ok_or("empty candidate")?;
-                self.point(lg, *o, a, b, bounds)
-            };
-            if let Some((a, b)) = supplement(None, town.lat_e7.is_none())? {
+                let (o, a, b) = items.pop().ok_or("empty candidate")?;
+                if let Some(point) = self.point(lg, o, &a, &b, None)? {
+                    candidates.push((number, point, o, a, b));
+                }
+            }
+            let median =
+                (children.is_empty() && rep.is_none() && !candidates.is_empty()).then(|| {
+                    (
+                        median_e7(candidates.iter().map(|(_, p, ..)| p.0).collect()),
+                        median_e7(candidates.iter().map(|(_, p, ..)| p.1).collect()),
+                    )
+                });
+            let mut accepted = BTreeMap::new();
+            for (number, candidate, o, a, b) in candidates {
+                let kx = 111.0e-7 * (candidate.0 as f64 * 1e-7).to_radians().cos();
+                let limit = self.margin * self.margin;
+                let close = |(y, x): Point| {
+                    ((y - candidate.0) as f64 * 111.0e-7).powi(2)
+                        + ((x - candidate.1) as f64 * kx).powi(2)
+                        <= limit
+                };
+                if let Some(center) = median {
+                    if !close(center) {
+                        self.reject(lg, o, &a, &b, "isj_median_distance")?;
+                        continue;
+                    }
+                    self.stats.isj_supplements_no_abr_ref += 1;
+                } else if !children.iter().copied().any(close) {
+                    if !rep.is_some_and(close) {
+                        self.reject(lg, o, &a, &b, "town_distance")?;
+                        continue;
+                    }
+                    if children.is_empty() {
+                        self.stats.isj_supplements_town_rep_only += 1;
+                    } else {
+                        self.stats.isj_supplements_rep_fallback += 1;
+                    }
+                }
+                accepted.insert(number, candidate);
+            }
+            if let Some((a, b)) = accepted.remove(&None) {
                 town.lat_e7 = Some(a);
                 town.lon_e7 = Some(b);
                 town.town_isj = true
@@ -956,7 +1062,7 @@ impl<'a> Input<'a> {
             for (key, (same, p)) in blocks.range(range) {
                 let mut row = town.clone();
                 (row.block, row.branch) = key.1;
-                let extra = supplement(Some(key.1), p.is_none())?;
+                let extra = accepted.remove(&Some(key.1));
                 row.block_same = *same;
                 row.block_isj = extra.is_some();
                 let point = p.or(extra);

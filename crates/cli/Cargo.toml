@@ -9,6 +9,13 @@ license.workspace = true
 jgeocode-core = {path = "../core", default-features=false}
 jgeocode-builder = {path = "../builder"}
 serde_json.workspace = true
+jgeocode-format = {path="../format"}
+bytemuck.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+xxhash-rust.workspace = true
+rayon = "=1.10.0"
+zstd = {version="0.13",default-features=false}
 memmap2.workspace = true
 [[bin]]
 name = "jgeocode"

@@ -1,10 +1,10 @@
 {
-  "schema_version": 1,
-  "phase": "3b",
+  "schema_version": 2,
+  "phase": "4b",
   "target": "x86_64-pc-windows-gnu",
   "rust": "1.85.1",
   "profile": "release",
-  "memory_sampling_seconds": 1,
+  "memory_sampling_seconds": 2,
   "working_set_limit_large_verification_bytes": 3221225472,
   "sources": {
     "abr_snapshot": 20261229,
@@ -34,37 +34,245 @@
     "population": "https://www.stat.go.jp/data/jinsui/2024np/pdf/2024tables.pdf",
     "sample": "80k residential and 15k parcel each split evenly between uniform and population weights, plus 5k regional probes",
     "reverse": "1100 jittered town positions per prefecture, sampling with replacement where needed. Radii tested in sequence.",
-    "occupancy": "instrumented core copy over 100k inputs and additional municipality and ward keys",
-    "conditions": "Sequential local benchmarks after builds. No controlled CPU isolation.",
+    "conditions": "Sequential local release CLI after builds, no CPU isolation. Quality gates overlapped the first build.",
     "missing_sources": "HTTP 404 is unavailable, not zero records.",
     "sample_unique_inputs": 99983,
     "parcel_policy": "Digit-boundary alternatives kept ambiguous. The same fixed sample had 3 wrong assignments and 4365 ambiguous results before the query fix.",
-    "verification": "Final Windows CLI caps its own verification working set above 3 GiB. First full run predates the cap.",
-    "growth": "The table, grid and file phases are cumulative checkpoints differenced in seconds; full second run is the reference.",
     "coverage": "ABR includes all available ZIPs; 404s are not zero-record municipalities. The stress sample excludes parcel branches and nonnumeric parcels.",
     "street_input": "Synthetic street prefix attached to real Kyoto town names",
-    "distance_review": "Same municipality plus a unique matching ISJ town centroid within 5 km is a review signal only."
+    "pack": "4 MiB independent frames; 8 workers, 4 for repeated packages. Transfer includes SHA-256, excludes optional dictionary verification. MB = 10^6 B. Phase 4a sizes refer to different raw builds.",
+    "memory": "Windows process peak working set. Build sampled every 2 s, other processes every 0.25 s, final counters after exit."
   },
   "profiles": {
-    "residential": {
-      "threads": 9,
-      "elapsed_s": 907.571,
-      "stage_s": {
-        "partition": 168.353,
-        "n03_decode_dissolve": 16.135,
-        "overlap": 5.237,
-        "buffers": 273.985,
-        "partition_margins": 158.185,
-        "grid": 142.37,
-        "tables": 138.773,
-        "emit_verify_publish": 4.533
+    "lite": {
+      "threads": 6,
+      "elapsed_s": 830.27,
+      "peak_working_set_bytes": 1593737216,
+      "min_available_physical_bytes": 5695901696,
+      "min_available_commit_bytes": 8427642880,
+      "bytes": 283367922,
+      "sha256": "acaf8a1965e3c165a2cc8048e092bc7f725f951e8cd133fb8e27595b9e605aa7",
+      "content_xxh3_64": "cdbfcdd308440f26",
+      "verified": true,
+      "attribution": true,
+      "section_bytes": {
+        "BoundaryGeom": 152635688,
+        "ChomeTable": 910080,
+        "GridL1": 1331264,
+        "GridL2": 13917248,
+        "Metadata": 98980,
+        "MuniTable": 55276,
+        "StringPool": 13327893,
+        "TownLatIndex": 401714,
+        "TownSoA": 19594652,
+        "TrieMuni": 1091192,
+        "TrieTown": 80003304
       },
-      "peak_working_set_bytes": 1764827136,
-      "min_available_physical_bytes": 5461168128,
-      "min_available_commit_bytes": 8486510592,
-      "bytes": 970921952,
-      "sha256": "22314101816df5cc491da5706de7b416256902603f7caa099c6dcc25ec439663",
-      "content_xxh3_64": "283d471803109309",
+      "counts": {
+        "municipalities": 1898,
+        "towns": 725718,
+        "blocks": 0,
+        "rsdt": 0
+      },
+      "spatial": {
+        "coincident_points": 0,
+        "grid_l1": {
+          "boundary": 0.04083834134615385,
+          "inland": 0.013753004807692308,
+          "sea": 0.9454086538461538
+        },
+        "grid_l2": {
+          "boundary": 0.10995758912147745,
+          "inland": 0.7142663343389007,
+          "sea": 0.1757760765396218
+        },
+        "max_cell_vertices": 16526,
+        "overlapping_municipality_pairs": 4678,
+        "polygon_checked": true,
+        "strait_splits": 1284,
+        "unknown_count": 0,
+        "unknown_lg_codes": []
+      },
+      "audit": {
+        "abr_outside_muni_block": 69,
+        "abr_outside_muni_parcel": 0,
+        "abr_outside_muni_rsdt": 100313,
+        "abr_outside_muni_town": 31,
+        "isj_block_supplements": 0,
+        "isj_collisions": 2922874,
+        "isj_deleted": 22377,
+        "isj_existing": 858026,
+        "isj_supplements": 892,
+        "isj_supplements_no_abr_ref": 886,
+        "isj_supplements_rep_fallback": 0,
+        "isj_supplements_town_rep_only": 2,
+        "isj_town_supplements": 892,
+        "isj_unmatched": 15975947,
+        "polygon_checked": true,
+        "quarantine_reasons": {},
+        "quarantined": 0,
+        "isj_supplements_child": 4
+      },
+      "bench": {
+        "forward": {
+          "input_count": 100000,
+          "mode": "forward",
+          "sorted": {
+            "p50_ns": 700,
+            "p95_ns": 1400,
+            "p99_ns": 2000,
+            "queries": 100000,
+            "queries_per_second": 1347656.2236785893
+          },
+          "status_counts": {
+            "ambiguous": 4395,
+            "resolved": 95605,
+            "unresolved": 0
+          },
+          "synthetic": false,
+          "unsorted": {
+            "p50_ns": 1600,
+            "p95_ns": 2500,
+            "p99_ns": 3100,
+            "queries": 100000,
+            "queries_per_second": 632940.2352512267
+          },
+          "warmup": 1000
+        },
+        "reverse": {
+          "input_count": 51700,
+          "mode": "reverse",
+          "sorted": {
+            "p50_ns": 300,
+            "p95_ns": 700,
+            "p99_ns": 1100,
+            "queries": 51700,
+            "queries_per_second": 3428973.1651345724
+          },
+          "status_counts": {
+            "invalid_input": 0,
+            "out_of_radius": 0,
+            "resolved": 51698,
+            "sea_or_outside": 2,
+            "undetermined": 0
+          },
+          "synthetic": false,
+          "unsorted": {
+            "p50_ns": 400,
+            "p95_ns": 1200,
+            "p99_ns": 1800,
+            "queries": 51700,
+            "queries_per_second": 1908777.4225228352
+          },
+          "warmup": 1000
+        }
+      },
+      "stress": {
+        "forward_checked": 100000,
+        "wrong_at_resolved_depth": 0,
+        "reverse_comparisons": 155100,
+        "mismatches": 0
+      },
+      "sea_check": {
+        "tested": 23,
+        "false_matches": 0
+      },
+      "pack": {
+        "3": {
+          "bytes": 152789206,
+          "phase4a_zstd_bytes": 169048923,
+          "sha256": "35ec1aa6df6f583e73e10878b31860d975d8a9130a2098c0ce49e6f87b831dd5",
+          "pack_s": 1.0222725,
+          "unpack_s": 0.557911,
+          "unpack_with_verify_s": 0.9924878,
+          "unpack_MB_s": 507.91,
+          "pack_peak_bytes": 73338880,
+          "unpack_with_verify_peak_bytes": 416940032,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
+        },
+        "9": {
+          "bytes": 146790700,
+          "phase4a_zstd_bytes": 163268565,
+          "sha256": "f7251029be9808ffad52a498ccee06890dbef945f82c9a95346a5ba223a7acca",
+          "pack_s": 2.6980836,
+          "unpack_s": 0.5551808,
+          "unpack_with_verify_s": 0.9838313,
+          "unpack_MB_s": 510.41,
+          "pack_peak_bytes": 152952832,
+          "unpack_with_verify_peak_bytes": 416952320,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
+        },
+        "19": {
+          "bytes": 115536795,
+          "phase4a_zstd_bytes": 123004032,
+          "sha256": "35497fe99119189e9c6fa660060ad8efe3c63b9084b01afe6f0a7a785ca41154",
+          "pack_s": 16.6206917,
+          "unpack_s": 0.5662372,
+          "unpack_with_verify_s": 0.9963311,
+          "unpack_MB_s": 500.44,
+          "pack_peak_bytes": 472735744,
+          "unpack_with_verify_peak_bytes": 416923648,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
+        }
+      },
+      "indexed_towns": 197017,
+      "radius_percentiles_ns_p50_p95_p99": {
+        "500m": [
+          500,
+          1300,
+          1900
+        ],
+        "5km": [
+          500,
+          1400,
+          2300
+        ],
+        "unlimited": [
+          500,
+          1400,
+          2400
+        ]
+      },
+      "previous_reverse": {
+        "input_count": 51700,
+        "mode": "reverse",
+        "sorted": {
+          "p50_ns": 1900,
+          "p95_ns": 10300,
+          "p99_ns": 26000,
+          "queries": 51700,
+          "queries_per_second": 288083.4316364643
+        },
+        "status_counts": {
+          "invalid_input": 0,
+          "out_of_radius": 0,
+          "resolved": 51698,
+          "sea_or_outside": 2,
+          "undetermined": 0
+        },
+        "synthetic": false,
+        "unsorted": {
+          "p50_ns": 2100,
+          "p95_ns": 11500,
+          "p99_ns": 26200,
+          "queries": 51700,
+          "queries_per_second": 265612.3005724279
+        },
+        "warmup": 1000
+      }
+    },
+    "residential": {
+      "threads": 6,
+      "elapsed_s": 770.245,
+      "peak_working_set_bytes": 1745424384,
+      "min_available_physical_bytes": 5671841792,
+      "min_available_commit_bytes": 8289710080,
+      "bytes": 970922144,
+      "sha256": "aeb7dbab598c9837712b7e7c5c88984dbe6675b49f512824f5d3713637ee99f4",
+      "content_xxh3_64": "381a62e30e7bccef",
       "verified": true,
       "attribution": true,
       "section_bytes": {
@@ -74,7 +282,7 @@
         "CoordOverflow": 43961896,
         "GridL1": 1331264,
         "GridL2": 13917248,
-        "Metadata": 98794,
+        "Metadata": 99008,
         "MuniTable": 55276,
         "RevPoints": 403001504,
         "RsdtSoA": 197799536,
@@ -108,6 +316,26 @@
         "unknown_count": 0,
         "unknown_lg_codes": []
       },
+      "audit": {
+        "abr_outside_muni_block": 71,
+        "abr_outside_muni_parcel": 0,
+        "abr_outside_muni_rsdt": 100291,
+        "abr_outside_muni_town": 31,
+        "isj_block_supplements": 209,
+        "isj_collisions": 2922874,
+        "isj_deleted": 22377,
+        "isj_existing": 858026,
+        "isj_supplements": 1101,
+        "isj_supplements_no_abr_ref": 886,
+        "isj_supplements_rep_fallback": 0,
+        "isj_supplements_town_rep_only": 2,
+        "isj_town_supplements": 892,
+        "isj_unmatched": 15975947,
+        "polygon_checked": true,
+        "quarantine_reasons": {},
+        "quarantined": 0,
+        "isj_supplements_child": 213
+      },
       "bench": {
         "forward": {
           "input_count": 100000,
@@ -115,9 +343,9 @@
           "sorted": {
             "p50_ns": 1100,
             "p95_ns": 2000,
-            "p99_ns": 2800,
+            "p99_ns": 2700,
             "queries": 100000,
-            "queries_per_second": 848838.0680106037
+            "queries_per_second": 851166.6941877231
           },
           "status_counts": {
             "ambiguous": 4395,
@@ -126,11 +354,11 @@
           },
           "synthetic": false,
           "unsorted": {
-            "p50_ns": 2900,
-            "p95_ns": 4100,
-            "p99_ns": 5000,
+            "p50_ns": 2600,
+            "p95_ns": 3600,
+            "p99_ns": 4200,
             "queries": 100000,
-            "queries_per_second": 313374.805355074
+            "queries_per_second": 398471.9398052349
           },
           "warmup": 1000
         },
@@ -142,7 +370,7 @@
             "p95_ns": 2900,
             "p99_ns": 3800,
             "queries": 51700,
-            "queries_per_second": 1221849.6014217886
+            "queries_per_second": 1209670.8151122278
           },
           "status_counts": {
             "invalid_input": 0,
@@ -157,335 +385,84 @@
             "p95_ns": 4000,
             "p99_ns": 5100,
             "queries": 51700,
-            "queries_per_second": 696850.0222398944
+            "queries_per_second": 794010.3666730658
           },
           "warmup": 1000
         }
       },
       "stress": {
-        "by_mode": {
-          "building": {
-            "Ambiguous": 8,
-            "Rsdt": 15983
-          },
-          "full": {
-            "Ambiguous": 8,
-            "Rsdt": 16006
-          },
-          "implicit": {
-            "Ambiguous": 4204,
-            "Rsdt": 11805
-          },
-          "iwate": {
-            "Town": 1500
-          },
-          "jo": {
-            "Ambiguous": 25,
-            "Rsdt": 1475
-          },
-          "omit_pref": {
-            "Ambiguous": 12,
-            "Rsdt": 15969
-          },
-          "parcel": {
-            "Ambiguous": 74,
-            "Town": 14926
-          },
-          "street": {
-            "Ambiguous": 55,
-            "Town": 1945
-          },
-          "width": {
-            "Ambiguous": 9,
-            "Rsdt": 15996
-          }
-        },
-        "total": {
-          "Ambiguous": 4395,
-          "Rsdt": 77234,
-          "Town": 18371
-        },
-        "rate": {
-          "Ambiguous": 0.04395,
-          "Rsdt": 0.77234,
-          "Town": 0.18371
-        },
-        "wrong": 0
+        "forward_checked": 100000,
+        "wrong_at_resolved_depth": 0,
+        "reverse_comparisons": 153927,
+        "mismatches": 0
       },
       "sea_check": {
-        "points": 23,
-        "false_hits": 0
+        "tested": 23,
+        "false_matches": 0
       },
-      "reverse_validation": {
-        "points": 51700,
-        "compared_by_prefecture": [
-          1095,
-          1082,
-          980,
-          1093,
-          1093,
-          1082,
-          995,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1099,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1099,
-          1070,
-          1100,
-          1100,
-          1092,
-          1098,
-          1101,
-          1097,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1097,
-          1100,
-          1100,
-          1038,
-          1100,
-          1100,
-          1099,
-          1100,
-          1100,
-          1100,
-          1100,
-          1099,
-          1100,
-          1100,
-          1100
-        ],
-        "comparisons": 153927,
-        "mismatches": 0,
-        "sea_points": 23,
-        "sea_false_hits": 0,
-        "single_query_ns": {
-          "500m": {
-            "p50": 1700,
-            "p95": 5500,
-            "p99": 6800
-          },
-          "5km": {
-            "p50": 700,
-            "p95": 3900,
-            "p99": 5600
-          },
-          "unlimited": {
-            "p50": 1800,
-            "p95": 8700,
-            "p99": 12600
-          }
+      "pack": {
+        "3": {
+          "bytes": 425512875,
+          "phase4a_zstd_bytes": 523607307,
+          "sha256": "dd88bd7edcf49fe65be5eac613cb9e0dfe1ebccb32b3a03687e063f74d8576ab",
+          "pack_s": 2.9700498,
+          "unpack_s": 2.1923146,
+          "unpack_with_verify_s": 4.7339434,
+          "unpack_MB_s": 442.88,
+          "pack_peak_bytes": 73347072,
+          "unpack_with_verify_peak_bytes": 1104621568,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
+        },
+        "9": {
+          "bytes": 410272034,
+          "phase4a_zstd_bytes": 502813788,
+          "sha256": "41400ad0f3a2cf0a164fce5e0de13cbb3a71342e0771745bf83b8cee30299d96",
+          "pack_s": 6.7387819,
+          "unpack_s": 2.1949955,
+          "unpack_with_verify_s": 4.7130168999999995,
+          "unpack_MB_s": 442.33,
+          "pack_peak_bytes": 154468352,
+          "unpack_with_verify_peak_bytes": 1104510976,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
+        },
+        "19": {
+          "bytes": 353200359,
+          "phase4a_zstd_bytes": 426896484,
+          "sha256": "bac789ca9c2f4268594c431941434410efb15aca7340d57b7d98f6f0e2d4982c",
+          "pack_s": 38.9462456,
+          "unpack_s": 2.1156159,
+          "unpack_with_verify_s": 4.5669958,
+          "unpack_MB_s": 458.93,
+          "pack_peak_bytes": 473468928,
+          "unpack_with_verify_peak_bytes": 1104502784,
+          "raw_sha256_match": true,
+          "deterministic_repeat": true
         }
-      }
-    },
-    "lite": {
-      "threads": 10,
-      "elapsed_s": 859.521,
-      "stage_s": {
-        "partition": 144.277,
-        "n03_decode_dissolve": 13.84,
-        "overlap": 4.669,
-        "buffers": 274.917,
-        "partition_margins": 154.64,
-        "grid": 128.583,
-        "tables": 137.209,
-        "emit_verify_publish": 1.386
-      },
-      "peak_working_set_bytes": 1662550016,
-      "min_available_physical_bytes": 5939523584,
-      "min_available_commit_bytes": 8792084480,
-      "bytes": 282965928,
-      "sha256": "24d88bf7a4bef847dcf653955e28eaa405e6d03f7337cc07ba0cbcf5a8a76baf",
-      "content_xxh3_64": "e525c7f2ac665a56",
-      "verified": true,
-      "attribution": true,
-      "section_bytes": {
-        "BoundaryGeom": 152635688,
-        "ChomeTable": 910080,
-        "GridL1": 1331264,
-        "GridL2": 13917248,
-        "Metadata": 98766,
-        "MuniTable": 55276,
-        "StringPool": 13327893,
-        "TownSoA": 19594652,
-        "TrieMuni": 1091192,
-        "TrieTown": 80003304
-      },
-      "counts": {
-        "municipalities": 1898,
-        "towns": 725718,
-        "blocks": 0,
-        "rsdt": 0
-      },
-      "spatial": {
-        "coincident_points": 0,
-        "grid_l1": {
-          "boundary": 0.04083834134615385,
-          "inland": 0.013753004807692308,
-          "sea": 0.9454086538461538
-        },
-        "grid_l2": {
-          "boundary": 0.10995758912147745,
-          "inland": 0.7142663343389007,
-          "sea": 0.1757760765396218
-        },
-        "max_cell_vertices": 16526,
-        "overlapping_municipality_pairs": 4678,
-        "polygon_checked": true,
-        "strait_splits": 1284,
-        "unknown_count": 0,
-        "unknown_lg_codes": []
-      },
-      "bench": {
-        "forward": {
-          "input_count": 100000,
-          "mode": "forward",
-          "sorted": {
-            "p50_ns": 700,
-            "p95_ns": 1400,
-            "p99_ns": 2000,
-            "queries": 100000,
-            "queries_per_second": 1351468.2350906024
-          },
-          "status_counts": {
-            "ambiguous": 4395,
-            "resolved": 95605,
-            "unresolved": 0
-          },
-          "synthetic": false,
-          "unsorted": {
-            "p50_ns": 1500,
-            "p95_ns": 2400,
-            "p99_ns": 3000,
-            "queries": 100000,
-            "queries_per_second": 631064.1318924036
-          },
-          "warmup": 1000
-        },
-        "reverse": {
-          "input_count": 51700,
-          "mode": "reverse",
-          "sorted": {
-            "p50_ns": 1900,
-            "p95_ns": 10300,
-            "p99_ns": 26000,
-            "queries": 51700,
-            "queries_per_second": 288083.4316364643
-          },
-          "status_counts": {
-            "invalid_input": 0,
-            "out_of_radius": 0,
-            "resolved": 51698,
-            "sea_or_outside": 2,
-            "undetermined": 0
-          },
-          "synthetic": false,
-          "unsorted": {
-            "p50_ns": 2100,
-            "p95_ns": 11500,
-            "p99_ns": 26200,
-            "queries": 51700,
-            "queries_per_second": 265612.3005724279
-          },
-          "warmup": 1000
-        }
-      },
-      "stress": {
-        "by_mode": {
-          "building": {
-            "Ambiguous": 8,
-            "Town": 15983
-          },
-          "full": {
-            "Ambiguous": 8,
-            "Town": 16006
-          },
-          "implicit": {
-            "Ambiguous": 4204,
-            "Town": 11805
-          },
-          "iwate": {
-            "Town": 1500
-          },
-          "jo": {
-            "Ambiguous": 25,
-            "Town": 1475
-          },
-          "omit_pref": {
-            "Ambiguous": 12,
-            "Town": 15969
-          },
-          "parcel": {
-            "Ambiguous": 74,
-            "Town": 14926
-          },
-          "street": {
-            "Ambiguous": 55,
-            "Town": 1945
-          },
-          "width": {
-            "Ambiguous": 9,
-            "Town": 15996
-          }
-        },
-        "total": {
-          "Ambiguous": 4395,
-          "Town": 95605
-        },
-        "rate": {
-          "Ambiguous": 0.04395,
-          "Town": 0.95605
-        },
-        "wrong": 0
-      },
-      "sea_check": {
-        "points": 23,
-        "false_hits": 0
       }
     },
     "full": {
       "threads": 9,
-      "elapsed_s": 2101.614,
-      "stage_s": {
-        "partition": 627.538,
-        "n03_decode_dissolve": 13.508,
-        "overlap": 4.163,
-        "buffers": 240.538,
-        "partition_margins": 144.178,
-        "grid": 91.325,
-        "tables": 932.866,
-        "emit_verify_publish": 47.497
-      },
+      "elapsed_s": 2116.77,
       "peak_working_set_bytes": 3221229568,
-      "min_available_physical_bytes": 4435038208,
-      "min_available_commit_bytes": 8490393600,
-      "bytes": 6260214528,
-      "sha256": "05bdfa5fc7aefe68ed8909f54a9ab8b390b922a0c23c00e4c50d3f0e02913652",
-      "content_xxh3_64": "a26ebb0fc7e7c693",
+      "min_available_physical_bytes": 3666739200,
+      "min_available_commit_bytes": 8168062976,
+      "bytes": 6260194608,
+      "sha256": "d425d669878cc81488012291e7158852b253c788759d14ba1d2536ce0fff7669",
+      "content_xxh3_64": "70d9c8fccf396efa",
       "verified": true,
       "attribution": true,
       "section_bytes": {
         "BlockSoA": 3042215896,
         "BoundaryGeom": 180110764,
         "ChomeTable": 910080,
-        "CoordOverflow": 744820352,
+        "CoordOverflow": 744803600,
         "GridL1": 1331264,
         "GridL2": 13917248,
-        "Metadata": 1100135,
+        "Metadata": 1100367,
         "MuniTable": 55276,
-        "RevPoints": 1963936192,
+        "RevPoints": 1963932720,
         "RsdtSoA": 197799536,
         "StringPool": 13327893,
         "TownSoA": 19594652,
@@ -499,7 +476,7 @@
         "rsdt": 21977712
       },
       "spatial": {
-        "coincident_points": 3235053,
+        "coincident_points": 3233873,
         "grid_l1": {
           "boundary": 0.04083834134615385,
           "inland": 0.013753004807692308,
@@ -517,16 +494,39 @@
         "unknown_count": 0,
         "unknown_lg_codes": []
       },
+      "audit": {
+        "abr_outside_muni_block": 71,
+        "abr_outside_muni_parcel": 228083,
+        "abr_outside_muni_rsdt": 100291,
+        "abr_outside_muni_town": 31,
+        "isj_block_supplements": 3882722,
+        "isj_collisions": 2922874,
+        "isj_deleted": 22377,
+        "isj_existing": 3345853,
+        "isj_supplements": 3883614,
+        "isj_supplements_no_abr_ref": 236938,
+        "isj_supplements_rep_fallback": 237,
+        "isj_supplements_town_rep_only": 2391523,
+        "isj_town_supplements": 892,
+        "isj_unmatched": 9603382,
+        "polygon_checked": true,
+        "quarantine_reasons": {
+          "polygon": 28,
+          "town_distance": 2197
+        },
+        "quarantined": 2225,
+        "isj_supplements_child": 1254916
+      },
       "bench": {
         "forward": {
           "input_count": 100000,
           "mode": "forward",
           "sorted": {
-            "p50_ns": 1200,
+            "p50_ns": 1300,
             "p95_ns": 2400,
             "p99_ns": 3300,
             "queries": 100000,
-            "queries_per_second": 734375.0688476628
+            "queries_per_second": 733933.6421236811
           },
           "status_counts": {
             "ambiguous": 4395,
@@ -536,10 +536,10 @@
           "synthetic": false,
           "unsorted": {
             "p50_ns": 3100,
-            "p95_ns": 4500,
-            "p99_ns": 6200,
+            "p95_ns": 4200,
+            "p99_ns": 4800,
             "queries": 100000,
-            "queries_per_second": 303256.91865497065
+            "queries_per_second": 328521.91093311063
           },
           "warmup": 1000
         },
@@ -551,7 +551,7 @@
             "p95_ns": 3500,
             "p99_ns": 4500,
             "queries": 51700,
-            "queries_per_second": 516590.3438573212
+            "queries_per_second": 513110.11223911523
           },
           "status_counts": {
             "invalid_input": 0,
@@ -566,321 +566,111 @@
             "p95_ns": 5200,
             "p99_ns": 6500,
             "queries": 51700,
-            "queries_per_second": 334153.0964099548
+            "queries_per_second": 336506.38678708
           },
           "warmup": 1000
         }
       },
       "stress": {
-        "by_mode": {
-          "building": {
-            "Ambiguous": 8,
-            "Rsdt": 15983
-          },
-          "full": {
-            "Ambiguous": 8,
-            "Rsdt": 16006
-          },
-          "implicit": {
-            "Ambiguous": 4204,
-            "Rsdt": 11805
-          },
-          "iwate": {
-            "Town": 1500
-          },
-          "jo": {
-            "Ambiguous": 25,
-            "Rsdt": 1475
-          },
-          "omit_pref": {
-            "Ambiguous": 12,
-            "Rsdt": 15969
-          },
-          "parcel": {
-            "Ambiguous": 74,
-            "Block": 14926
-          },
-          "street": {
-            "Ambiguous": 55,
-            "Town": 1945
-          },
-          "width": {
-            "Ambiguous": 9,
-            "Rsdt": 15996
-          }
-        },
-        "total": {
-          "Ambiguous": 4395,
-          "Rsdt": 77234,
-          "Town": 3445,
-          "Block": 14926
-        },
-        "rate": {
-          "Ambiguous": 0.04395,
-          "Rsdt": 0.77234,
-          "Town": 0.03445,
-          "Block": 0.14926
-        },
-        "wrong": 0
+        "forward_checked": 100000,
+        "wrong_at_resolved_depth": 0,
+        "reverse_comparisons": 155073,
+        "mismatches": 0
       },
       "sea_check": {
-        "points": 23,
-        "false_hits": 0
+        "tested": 23,
+        "false_matches": 0
       },
-      "reverse_validation": {
-        "points": 51700,
-        "compared_by_prefecture": [
-          1095,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1099,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1098,
-          1101,
-          1099,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1099,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100,
-          1100
-        ],
-        "comparisons": 155073,
-        "mismatches": 0,
-        "sea_points": 23,
-        "sea_false_hits": 0,
-        "single_query_ns": {
-          "500m": {
-            "p50": 4400,
-            "p95": 7300,
-            "p99": 9000
-          },
-          "5km": {
-            "p50": 2100,
-            "p95": 5000,
-            "p99": 6500
-          },
-          "unlimited": {
-            "p50": 5700,
-            "p95": 12700,
-            "p99": 17300
-          }
+      "pack": {
+        "3": {
+          "bytes": 1666170196,
+          "phase4a_zstd_bytes": 2228692707,
+          "sha256": "9c7afe77e60c6a66212cfa26fe1a772fad57fc0cd11267368fbd36e73a2f659d",
+          "pack_s": 14.5130209,
+          "unpack_s": 14.6985574,
+          "unpack_with_verify_s": 32.7909249,
+          "unpack_MB_s": 425.91,
+          "pack_peak_bytes": 73568256,
+          "unpack_with_verify_peak_bytes": 1073750016,
+          "raw_sha256_match": true,
+          "deterministic_repeat": null
+        },
+        "9": {
+          "bytes": 1624166066,
+          "phase4a_zstd_bytes": 2067534678,
+          "sha256": "8b3e3e8115cf9acdd7f682e3ddc8b4460d57b84b655de65a2ad4bc4a663e28f4",
+          "pack_s": 29.839387,
+          "unpack_s": 14.5896703,
+          "unpack_with_verify_s": 32.0365902,
+          "unpack_MB_s": 429.08,
+          "pack_peak_bytes": 153751552,
+          "unpack_with_verify_peak_bytes": 1073750016,
+          "raw_sha256_match": true,
+          "deterministic_repeat": null
+        },
+        "19": {
+          "bytes": 1438938672,
+          "phase4a_zstd_bytes": 1832586175,
+          "sha256": "51d13b7daf51265a19b5d3813d0ee8b03ad4b1d4ad06dd428475577d418545ca",
+          "pack_s": 176.3948773,
+          "unpack_s": 14.5713717,
+          "unpack_with_verify_s": 31.1558534,
+          "unpack_MB_s": 429.62,
+          "pack_peak_bytes": 474710016,
+          "unpack_with_verify_peak_bytes": 1073750016,
+          "raw_sha256_match": true,
+          "deterministic_repeat": null
         }
       }
     }
   },
-  "hypotheses": {
-    "numbers_and_merges": {
-      "abolished": 0,
-      "abr_missing": 90727301,
-      "abr_missing_blocks": 90191176,
-      "abr_missing_towns": 529593,
-      "alias_collisions": 8364,
-      "ambiguous_position_ids": 185026,
-      "blocks": 178953861,
-      "branch_over_1023": 303114,
-      "chome_collisions": 5527,
-      "dual_system_towns": 1248,
-      "excluded_children": 384240,
-      "expansion_over_limit": 4,
-      "future": 0,
-      "isj_block_supplements": 3884095,
-      "isj_collisions": 2922874,
-      "isj_deleted": 22377,
-      "isj_existing": 3345853,
-      "isj_supplements": 3884987,
-      "isj_town_supplements": 892,
-      "isj_unmatched": 9603382,
-      "iwate_chiwari": 6671,
-      "kou_otsu": 18944,
-      "kyoto_duplicate_towns": 400,
-      "max_branch": 31723,
-      "max_expansion": 18,
-      "max_primary": 11111111,
-      "merged_different_coord": 0,
-      "merged_missing_coord": 0,
-      "merged_same_coord": 0,
-      "missing_coords": 86842314,
-      "multi_muni_keys": 100,
-      "municipalities": 1898,
-      "non_numeric_parcels": 5585953,
-      "omitted_parcel_ids": 1437,
-      "omitted_parcel_rows": 2874,
-      "parent_cities": 20,
-      "polygon_checked": true,
-      "primary_over_65535": 53,
-      "quarantine_reasons": {
-        "polygon": 28,
-        "town_distance": 824
-      },
-      "quarantined": 852,
-      "records": 200320559,
-      "rsdt": 21977712,
-      "rsdt_primary_overflow": 0,
-      "rsdt_sub_overflow": 0,
-      "system_mismatch": 28048220,
-      "towns": 725718,
-      "unsupported_numbers": 971,
-      "unsupported_parcels": 144472,
-      "zero_machiaza": 70
+  "determinism": {
+    "lite": {
+      "threads": 7,
+      "time": 820.305,
+      "peak": 1572540416,
+      "size": 283367922,
+      "sha": "acaf8a1965e3c165a2cc8048e092bc7f725f951e8cd133fb8e27595b9e605aa7"
     },
-    "homonyms": {
-      "nationwide_same_municipality_groups": 241,
-      "nationwide_ids": 525,
-      "kyoto_groups": 179,
-      "kyoto_ids": 400,
-      "kyoto_by_ward": {
-        "261017": 9,
-        "261025": 40,
-        "261033": 12,
-        "261041": 32,
-        "261050": 7,
-        "261068": 35,
-        "261076": 6,
-        "261084": 15,
-        "261092": 0,
-        "261106": 17,
-        "261114": 6
-      },
-      "synthetic_street_ambiguous": {
-        "numerator": 55,
-        "denominator": 2000,
-        "rate": 0.0275
-      }
-    },
-    "isj": {
-      "town": {
-        "numerator": 892,
-        "denominator": 529593,
-        "rate": 0.00168431
-      },
-      "block_including_parcel": {
-        "numerator": 3884095,
-        "denominator": 90191176,
-        "rate": 0.04306513
-      },
-      "collision_rows": 2922874,
-      "unmatched": 9603382,
-      "quarantine": {
-        "polygon": 28,
-        "town_distance": 824
-      },
-      "polygon_outside": 28,
-      "distance_inside": 824,
-      "distance_near_isj_town_review_candidates": 733,
-      "confirmed_overquarantine_rate": null
-    },
-    "candidate_occupancy": {
-      "muni": {
-        "limit": 32,
-        "maximum": 25,
-        "overflow": 0
-      },
-      "town": {
-        "limit": 64,
-        "maximum": 12,
-        "overflow": 0
-      }
+    "residential": {
+      "threads": 7,
+      "time": 804.257,
+      "peak": 1706016768,
+      "size": 970922144,
+      "sha": "aeb7dbab598c9837712b7e7c5c88984dbe6675b49f512824f5d3713637ee99f4"
     }
   },
-  "determinism": {
-    "stage1_both_byte_identical": true,
-    "full_first_run": {
-      "threads": 10,
-      "elapsed_s": 2352.537,
-      "stage_s": {
-        "partition": 778.596,
-        "n03_decode_dissolve": 13.484,
-        "overlap": 4.064,
-        "buffers": 272.254,
-        "partition_margins": 151.686,
-        "grid": 120.551,
-        "tables": 968.366,
-        "emit_verify_publish": 43.536
-      },
-      "peak_working_set_bytes": 6430507008,
-      "min_available_physical_bytes": 1313157120,
-      "min_available_commit_bytes": 7897272320,
-      "bytes": 6260214528,
-      "sha256": "05bdfa5fc7aefe68ed8909f54a9ab8b390b922a0c23c00e4c50d3f0e02913652",
-      "content_xxh3_64": "a26ebb0fc7e7c693",
-      "verified": true,
-      "attribution": true,
-      "section_bytes": {
-        "BlockSoA": 3042215896,
-        "BoundaryGeom": 180110764,
-        "ChomeTable": 910080,
-        "CoordOverflow": 744820352,
-        "GridL1": 1331264,
-        "GridL2": 13917248,
-        "Metadata": 1100135,
-        "MuniTable": 55276,
-        "RevPoints": 1963936192,
-        "RsdtSoA": 197799536,
-        "StringPool": 13327893,
-        "TownSoA": 19594652,
-        "TrieMuni": 1091192,
-        "TrieTown": 80003304
-      },
-      "counts": {
-        "municipalities": 1898,
-        "towns": 725718,
-        "blocks": 178953861,
-        "rsdt": 21977712
-      },
-      "spatial": {
-        "coincident_points": 3235053,
-        "grid_l1": {
-          "boundary": 0.04083834134615385,
-          "inland": 0.013753004807692308,
-          "sea": 0.9454086538461538
-        },
-        "grid_l2": {
-          "boundary": 0.10995758912147745,
-          "inland": 0.7142663343389007,
-          "sea": 0.1757760765396218
-        },
-        "max_cell_vertices": 16526,
-        "overlapping_municipality_pairs": 4678,
-        "polygon_checked": true,
-        "strait_splits": 1284,
-        "unknown_count": 0,
-        "unknown_lg_codes": []
-      }
+  "isj_review": {
+    "phase3b": {
+      "quarantined": 852,
+      "supplements": 3884987,
+      "polygon": 28,
+      "town_distance": 824
     },
-    "full_hashes_identical": true
+    "phase4b_initial": {
+      "no_abr_reference": 236938,
+      "polygon": 28,
+      "town_distance": 2197
+    },
+    "phase4b_initial_supplements": 3646676,
+    "initial_to_revision": [
+      [
+        "no_abr_reference",
+        "accepted",
+        236938
+      ],
+      [
+        "town_distance",
+        "town_distance",
+        2197
+      ],
+      [
+        "polygon",
+        "polygon",
+        28
+      ]
+    ],
+    "inazawa_recovered": 91,
+    "machida_polygon_retained": 2
   }
 }
