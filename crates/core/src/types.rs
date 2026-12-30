@@ -8,11 +8,13 @@ pub struct GeocodeResult<'inp> {
     pub input_byte_len: u32,
 }
 #[derive(Debug, Clone)]
+// Inline results keep the ambiguous path allocation-free too.
+#[allow(clippy::large_enum_variant)]
 pub enum GeocodeStatus<'inp> {
     /// 一意に解決（ただし到達階層は match_level で明示）
     Resolved(ResolvedAddress<'inp>),
     /// 複数候補が競合し、決定論的に1件へ絞れない（勝手に選ばない）
-    Ambiguous(Box<AmbiguousDetail<'inp>>),
+    Ambiguous(AmbiguousDetail<'inp>),
     /// 自治体レベル以前で解決不能
     Unresolved(UnresolvedReason),
 }
@@ -46,7 +48,8 @@ pub struct ResolvedAddress<'inp> {
 pub struct AmbiguousDetail<'inp> {
     pub reason: AmbiguityReason,
     /// 競合した候補一覧（最大件数で上限キャップし爆発防止）
-    pub candidates: Vec<AmbiguousCandidate<'inp>>,
+    pub candidates:
+        arrayvec::ArrayVec<AmbiguousCandidate<'inp>, { crate::MAX_AMBIGUOUS_CANDIDATES }>,
     pub total_candidate_count: u16,
     /// 元入力
     pub raw_input: &'inp str,

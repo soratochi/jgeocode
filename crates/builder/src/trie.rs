@@ -111,3 +111,75 @@ pub fn key_of(s: &str) -> String {
     }
     out
 }
+
+#[derive(Default)]
+pub struct Front {
+    groups: Vec<(u32, u32)>,
+    data: Vec<u8>,
+}
+impl Front {
+    pub fn insert(&mut self, keys: Keys<TownPosting>) -> Result<u32> {
+        let n = keys.0.len();
+        let o = self.data.len();
+        self.groups.push((o.try_into()?, n.try_into()?));
+        self.data.resize(o + 4 * n.div_ceil(32), 0);
+        let mut prev = String::new();
+        for (i, (key, (flags, items))) in keys.0.into_iter().enumerate() {
+            if key.is_empty()
+                || key.len() > 512
+                || key.contains('\0')
+                || items.is_empty()
+                || items.len() > 65535
+            {
+                return Err("invalid compact posting".into());
+            }
+            if i % 32 == 0 {
+                prev.clear();
+                let p = o + i / 32 * 4;
+                let rel = u32::try_from(self.data.len() - o)?;
+                self.data[p..p + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            let common = prev
+                .bytes()
+                .zip(key.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let b = &mut self.data;
+            put_var(b, common);
+            put_var(b, key.len() - common);
+            b.extend(&key.as_bytes()[common..]);
+            put_var(b, items.len());
+            put_var(b, flags as usize);
+            for p in items {
+                put_var(b, p.target_id as usize);
+                put_var(b, p.entry_flags as usize);
+                put_var(b, p.chome_count as usize)
+            }
+            prev = key;
+        }
+        Ok(if n == 0 {
+            0
+        } else {
+            self.groups.len().try_into()?
+        })
+    }
+    pub fn finish(self) -> Result<Vec<u8>> {
+        let base = u32::try_from(8 + self.groups.len() * 8)?;
+        let mut v = b"Y132".to_vec();
+        v.extend((self.groups.len() as u32).to_le_bytes());
+        for (p, n) in self.groups {
+            v.extend(p.checked_add(base).ok_or("FC offset")?.to_le_bytes());
+            v.extend(n.to_le_bytes())
+        }
+        v.extend(self.data);
+        u32::try_from(v.len())?;
+        Ok(v)
+    }
+}
+fn put_var(b: &mut Vec<u8>, mut n: usize) {
+    while n >= 128 {
+        b.push(n as u8 | 128);
+        n >>= 7
+    }
+    b.push(n as u8)
+}

@@ -32,15 +32,30 @@ jgeocode unpack demo.jagcp restored.jagc --verify
 
 ## 全国辞書の選び方
 
-`--profile` は `lite` と `standard`（既定）の 2 値です。Standard の住居版とフル版は入力マニフェストで地番を含めるかどうかで作り分けます。
+v0.1.0 の `--profile` は `lite` と `standard`（既定）です。v0.2 開発版では、町字までの検索用に `compact` を選べます。Standard の住居版とフル版は入力マニフェストで地番を含めるかどうかで作り分けます。
 
 |用途|構成|Raw MB|L19 MB|正引き P99 µs|逆引き P99 µs|
 |---|---|---:|---:|---:|---:|
+|配布容量を優先（v0.2 開発版）|Compact|77.374|15.904|8.2 / 6.1|2.4 / 2.0|
 |町字までの検索|Lite|283.4|115.5|3.1 / 2.0|1.8 / 1.1|
 |街区・住居番号まで|Standard 住居版|970.9|353.2|4.2 / 2.7|5.1 / 3.8|
 |住居表示に加え地番も収録|Standard フル版|6,260.2|1,438.9|4.8 / 3.3|6.5 / 4.5|
 
 全国 47 都道府県、1,898 自治体の実測。MB は十進、L19 は配布用圧縮レベル 19、P99 は未整列 / 整列。正引き 100,000 件、逆引き 51,700 点。実行環境や原典の更新によって値は変わります。住居表示実施区域の地番検索には対応しません（L-04）。フル版の地番原典にも取得時点で 59 本の HTTP 404 がありました。
+
+### Compact（v0.2 開発版）
+
+配布サイズを抑える第4の構成です。全国 47 都道府県で Raw 77.374 MB、JGPK v2 のレベル 19 で 15.904 MB です。使うにはこのブランチの CLI をソースからビルドしてください。行政界を含む入力が必要です。合成例は次のとおりです。
+
+```sh
+jgeocode build --profile compact eval/fixtures/reverse_dict compact.jagc
+jgeocode verify compact.jagc
+jgeocode attribution compact.jagc
+jgeocode pack compact.jagc compact.jagcp --threads 4 --json
+jgeocode unpack compact.jagcp restored.jagc --verify --json
+```
+
+Lite と同じく町字まで検索し、町字の緯度順索引を使います。境界は自治体間で頂点を同期し、10 m 相当の面積しきい値で簡略化します。これは最大位置誤差の保証ではありません。セル端は E7 を保持し、内部は原則 1e-5 度に量子化します。退化したリングは矩形または元精度で保持します。25 m の海岸マージンが必要な場合は Lite または Standard を選んでください。Compact では海上側の点や極小の島の判定が変わることがあります。極小片上の内部点 3,000 件のうち 143 件が簡略化前の陸地判定を失いました。
 
 ## データ原典と利用規約
 
@@ -118,8 +133,9 @@ target/release/jgeocode bench --mode reverse --json tmp/standard.jagc
 ```text
 jgeocode — オフライン日本住所検索
   pack <input.jagc> <output.jagcp> [--level 3|9|19] [--threads N] [--json]
+    compact: JGPK v2 (default level 19), other profiles: JGPK v1 (default level 9)
   unpack <input.jagcp> <output.jagc> [--threads N] [--verify] [--json]
-  build [--profile lite|standard] <source-dir> <file.jagc>
+  build [--profile lite|standard|compact] <source-dir> <file.jagc>
   bench [--mode reverse|forward] [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
   forward [--verify] [--json] <file.jagc> <address>
   attribution [--verify] <file.jagc>
@@ -140,7 +156,11 @@ jgeocode — オフライン日本住所検索
 
 `jgeocode-core` は既定で `mmap` と `reverse` を有効にする。`--no-default-features` では呼び出し側が用意したバイト列から正引きできる。
 
-Trie のルートは check = 0、空きノードは u32::MAX。CSR のオフセットは空の子範囲を許すため非減少、各親の範囲内の検索キーは狭義増加とする。
+開発版では `GeocodeStatus::Ambiguous` が `AmbiguousDetail` を直接保持し、`candidates` は最大 16 件の `ArrayVec` です。旧版の `Box` や `Vec` を明示して構築する Rust コードでは型の変更が必要です。総候補数、順位と CLI JSON の形式は従来どおりです。ヒープを使わない分、結果型のスタック使用量は増えます。
+
+Compact の Raw v2 は `TrieTownFC`（19）に自治体別の 32 キー単位の前方圧縮列を格納します。段階 A 正規化と原文位置の対応は従来と共通です。全前方一致の列挙はバケットをまたぎます。町字の欠損座標を省略し、混合セルの番号はビットマスクと累積件数から復元します。Raw v2 は `open` でもキーや境界の構造を検査します。v0.1.0 リーダーでは開けません。
+
+従来の Double-Array Trie のルートは check = 0、空きノードは u32::MAX。CSR のオフセットは空の子範囲を許すため非減少、各親の範囲内の検索キーは狭義増加とする。
 
 辞書の列読取エラーと通常の住所未一致を区別するには `Dict::try_forward` を使う。互換 API の `geocode` では列読取エラーを `UnresolvedReason::InvalidDictionary` として返す。構造全体の検証は初回の `open_verified` で行う。自治体候補が 32 件を超えた場合は自治体の曖昧結果を返す。町字候補は有効な境界を決定した後で収集し、64 件を超えても候補用バッファを拡張しない。
 
@@ -174,7 +194,9 @@ jgeocode pack demo.jagc demo.jagcp --level 9 --threads 4 --json
 jgeocode unpack demo.jagcp restored.jagc --threads 4 --verify --json
 ```
 
-配布用の JGPK v1 は 4 MiB ごとに独立した Zstd フレームを格納する。圧縮レベルは 3・9（既定）・19、並列度は 1〜8。展開時は宣言サイズと CRC、元の XXH3 と SHA-256 を照合し、成功後に出力を公開する。`--verify` はさらに辞書構造を検査する。信頼できる配布元のハッシュは別途確認すること。CLI のビルドには zstd-sys 用の C コンパイラも必要。core は引き続き Raw の .jagc を直接参照する。
+Compact には自動で JGPK v2 を使います。既定レベルは 19、指定可能な値は 3・9・19 です。各セクションを独立した Zstd フレームに格納します。境界は異なる自治体間のアークだけを共有し、町字キーは表示名参照と残差から戻します。復元時には親セクションの CRC を検査してから参照を解決し、Raw 全体の SHA-256 を照合してからファイルを確定します。v2 の実装上限は Raw・パッケージ・前処理後の合計がそれぞれ 192 MiB、各セクションとその前処理後が 96 MiB、境界が 60 万セル・800 万頂点です。
+
+従来の 3 構成で使う配布用の JGPK v1 は 4 MiB ごとに独立した Zstd フレームを格納する。圧縮レベルは 3・9（既定）・19、並列度は 1〜8。展開時は宣言サイズと CRC、元の XXH3 と SHA-256 を照合し、成功後に出力を公開する。`--verify` はさらに辞書構造を検査する。信頼できる配布元のハッシュは別途確認すること。CLI のビルドには zstd-sys 用の C コンパイラも必要。core は引き続き Raw の .jagc を直接参照する。
 
 Lite の Raw v1 任意セクション `TownLatIndex`（18）は自治体別の u32 オフセットと、緯度・経度・町字 ID 順の自治体内行番号（通常 u16、町字が 65,536 件を超える自治体があれば u32）を持つ。索引なしの旧 Lite は全走査で読める。既存の境界簡略化・25 m 海岸マージンは維持した。
 

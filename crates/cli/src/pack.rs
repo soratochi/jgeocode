@@ -17,6 +17,7 @@ use std::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
+mod v2;
 const CHUNK: usize = 4 << 20;
 const MAGIC: &[u8; 6] = b"JGPK\x01\0";
 
@@ -223,16 +224,20 @@ impl Transfer<'_> {
         Ok(n)
     }
 }
+pub enum Mode {
+    Pack(Option<i32>),
+    Unpack,
+}
 pub fn run(
     path: &Path,
     out: &Path,
-    level: Option<i32>,
+    mode: Mode,
     threads: usize,
     verify: bool,
     as_json: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let packing = level.is_some();
+    let packing = matches!(mode, Mode::Pack(_));
     let (input, output) = if packing {
         ("jagc", "jagcp")
     } else {
@@ -243,6 +248,16 @@ pub fn run(
     }
     let mut src = File::open(path)?;
     let src_len = src.metadata()?.len();
+    let sig = read::<6>(&mut src)?;
+    seek(&mut src, 0)?;
+    let v2 = sig[4..] == [2, 0];
+    let level = match mode {
+        Mode::Pack(l) => Some(l.unwrap_or(if v2 { 19 } else { 9 })),
+        Mode::Unpack => None,
+    };
+    if v2 {
+        return v2::run(src, out, level, threads, verify, as_json);
+    }
     let mut pkg = [0; 64];
     let raw_len = if packing {
         src_len

@@ -44,6 +44,231 @@
     "memory": "Windows process peak working set. Build sampled every 2 s, other processes every 0.25 s, final counters after exit."
   },
   "profiles": {
+    "compact": {
+      "phase": "5b",
+      "format_major": 2,
+      "jgpk_version": 2,
+      "boundary_tolerance_m": 10,
+      "coastline_margin_m": 0,
+      "threads": 6,
+      "elapsed_s": 874.476,
+      "peak_working_set_bytes": 1613672448,
+      "min_available_physical_bytes": 3957317632,
+      "min_available_commit_bytes": 6660235264,
+      "bytes": 77373746,
+      "sha256": "5b4ef95fae4d1304b29c0bf195d53e69c7b0ecd3ffede22925403f99c048ad2a",
+      "content_xxh3_64": "99bd41c8741841d6",
+      "verified": true,
+      "attribution": true,
+      "section_bytes": {
+        "BoundaryGeom": 20306948,
+        "ChomeTable": 910080,
+        "GridL1": 748864,
+        "GridL2": 7828480,
+        "Metadata": 99246,
+        "MuniTable": 55276,
+        "StringPool": 13327893,
+        "TownLatIndex": 401714,
+        "TownSoA": 15546488,
+        "TrieMuni": 1091192,
+        "TrieTownFC": 17056911
+      },
+      "counts": {
+        "municipalities": 1898,
+        "towns": 725718,
+        "blocks": 0,
+        "rsdt": 0
+      },
+      "audit": {
+        "degenerate_retained": 2602,
+        "inserted_vertices": 175906,
+        "precision_fallback_cells": 3597,
+        "small_fragment_losses": 143,
+        "small_fragment_samples": 3000,
+        "source_conflict_cells": [
+          36949,
+          261515
+        ]
+      },
+      "bench": {
+        "forward": {
+          "input_count": 100000,
+          "mode": "forward",
+          "sorted": {
+            "p50_ns": 2000,
+            "p95_ns": 3400,
+            "p99_ns": 6100,
+            "queries": 100000,
+            "queries_per_second": 479525.0017143019
+          },
+          "status_counts": {
+            "ambiguous": 4395,
+            "resolved": 95605,
+            "unresolved": 0
+          },
+          "synthetic": false,
+          "unsorted": {
+            "p50_ns": 2600,
+            "p95_ns": 4900,
+            "p99_ns": 8200,
+            "queries": 100000,
+            "queries_per_second": 350026.689535077
+          },
+          "warmup": 1000
+        },
+        "reverse": {
+          "input_count": 51700,
+          "mode": "reverse",
+          "sorted": {
+            "p50_ns": 400,
+            "p95_ns": 1000,
+            "p99_ns": 2000,
+            "queries": 51700,
+            "queries_per_second": 2080541.5041872405
+          },
+          "status_counts": {
+            "invalid_input": 0,
+            "out_of_radius": 0,
+            "resolved": 51675,
+            "sea_or_outside": 25,
+            "undetermined": 0
+          },
+          "synthetic": false,
+          "unsorted": {
+            "p50_ns": 500,
+            "p95_ns": 1300,
+            "p99_ns": 2400,
+            "queries": 51700,
+            "queries_per_second": 1610371.1640771981
+          },
+          "warmup": 1000
+        }
+      },
+      "stress": {
+        "forward_checked": 100000,
+        "wrong_at_resolved_depth": 0,
+        "reverse_comparisons": 155100,
+        "mismatches": 0,
+        "boundary_compared": 79228,
+        "boundary_mismatches": 0,
+        "da_keys": 1083310,
+        "posting_mismatches": 0
+      },
+      "sea_check": {
+        "points": 23,
+        "false_hits": 0
+      },
+      "pack": {
+        "3": {
+          "bytes": 18309683,
+          "sha256": "979b51f6edd799a3c637e0a8179e66bc26c7be0ee7a593128f934f200a05fb06",
+          "pack_s": 3.2368588,
+          "pack_8_threads_s": 3.2318551,
+          "unpack_s": 1.015059,
+          "unpack_with_verify_s": 1.2141975999999999,
+          "unpack_MB_s": 76.23,
+          "pack_peak_bytes": 848752640,
+          "unpack_peak_bytes": 219963392,
+          "unpack_with_verify_peak_bytes": 219844608,
+          "raw_sha256_match": true,
+          "identical_pack_threads": [
+            4,
+            8
+          ],
+          "section_bytes": {
+            "Metadata": 18036,
+            "StringPool": 3006494,
+            "TrieMuni": 269598,
+            "ChomeTable": 194158,
+            "MuniTable": 22733,
+            "TownSoA": 1951578,
+            "GridL1": 11668,
+            "GridL2": 612956,
+            "BoundaryGeom": 9980866,
+            "TownLatIndex": 276359,
+            "TrieTownFC": 1964299
+          }
+        },
+        "9": {
+          "bytes": 17302930,
+          "sha256": "6945c78aecd21208d246e527486a18a444e662c1b1b881a82a70a43e098aaa26",
+          "pack_s": 3.5737783,
+          "pack_8_threads_s": 3.5557283,
+          "unpack_s": 0.9818597,
+          "unpack_with_verify_s": 1.2184752,
+          "unpack_MB_s": 78.8,
+          "pack_peak_bytes": 848744448,
+          "unpack_peak_bytes": 220028928,
+          "unpack_with_verify_peak_bytes": 220024832,
+          "raw_sha256_match": true,
+          "identical_pack_threads": [
+            4,
+            8
+          ],
+          "section_bytes": {
+            "Metadata": 18732,
+            "StringPool": 2802098,
+            "TrieMuni": 259068,
+            "ChomeTable": 184603,
+            "MuniTable": 22887,
+            "TownSoA": 1719464,
+            "GridL1": 10480,
+            "GridL2": 499127,
+            "BoundaryGeom": 9752593,
+            "TownLatIndex": 270966,
+            "TrieTownFC": 1761974
+          }
+        },
+        "19": {
+          "bytes": 15903529,
+          "sha256": "595df858079a180697b2ea27ac70aeb2be734feab1bf56345c6a6348b900d343",
+          "pack_s": 9.8374266,
+          "pack_8_threads_s": 9.8779602,
+          "unpack_s": 1.0026533,
+          "unpack_with_verify_s": 1.0966354,
+          "unpack_MB_s": 77.17,
+          "pack_peak_bytes": 848715776,
+          "unpack_peak_bytes": 203214848,
+          "unpack_with_verify_peak_bytes": 203198464,
+          "raw_sha256_match": true,
+          "identical_pack_threads": [
+            4,
+            8
+          ],
+          "section_bytes": {
+            "Metadata": 15990,
+            "StringPool": 2343442,
+            "TrieMuni": 197883,
+            "ChomeTable": 177567,
+            "MuniTable": 17491,
+            "TownSoA": 1608111,
+            "GridL1": 9408,
+            "GridL2": 405830,
+            "BoundaryGeom": 9253162,
+            "TownLatIndex": 267299,
+            "TrieTownFC": 1606408
+          }
+        }
+      },
+      "radius_percentiles_ns_p50_p95_p99": {
+        "500m": [
+          500,
+          1300,
+          2400
+        ],
+        "5km": [
+          600,
+          1500,
+          3100
+        ],
+        "unlimited": [
+          600,
+          1600,
+          3200
+        ]
+      },
+      "measurement": "Windows peak working set, 250 ms polling. Builder runs overlapped separate validation processes. CLI bench and final pack/unpack run sequentially after both builds."
+    },
     "lite": {
       "threads": 6,
       "elapsed_s": 830.27,
@@ -625,6 +850,13 @@
     }
   },
   "determinism": {
+    "compact": {
+      "threads": 7,
+      "time": 910.797,
+      "peak": 1602891776,
+      "size": 77373746,
+      "sha": "5b4ef95fae4d1304b29c0bf195d53e69c7b0ecd3ffede22925403f99c048ad2a"
+    },
     "lite": {
       "threads": 7,
       "time": 820.305,

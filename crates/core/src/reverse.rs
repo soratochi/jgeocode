@@ -79,8 +79,8 @@ impl Search {
         }
         let before = self.best;
         let candidate = RevPoint {
-            lat_e7: *at(v.lat, t)?,
-            lon_e7: *at(v.lon, t)?,
+            lat_e7: v.coord(t).ok_or(Bounds)?.lat_e7,
+            lon_e7: v.coord(t).ok_or(Bounds)?.lon_e7,
             level_and_flags: 3 | (f << 2),
             ref_id: t as u32,
             ..Default::default()
@@ -172,14 +172,11 @@ impl Search {
     fn locate(&self, s: &Spatial<'_>, margin: bool, w: &mut W) -> R<Option<u16>> {
         let x = self.x - LON_MIN_E7;
         let y = self.y - LAT_MIN_E7;
-        let mut c = *at(
-            s.l1,
-            (y / L1_STEP_E7) as usize * L1_COLS + (x / L1_STEP_E7) as usize,
-        )?;
+        let mut c =
+            s.l1.get((y / L1_STEP_E7) as usize * L1_COLS + (x / L1_STEP_E7) as usize)?;
         if c & TAG_MASK == TAG_MIXED {
             let sub = (y / L2_STEP_E7 % 16) * 16 + x / L2_STEP_E7 % 16;
-            c = *at(
-                s.l2,
+            c = s.l2.get(
                 ((c & !TAG_MASK) as usize)
                     .checked_mul(256)
                     .and_then(|i| i.checked_add(sub as usize))
@@ -198,6 +195,20 @@ impl Search {
                 Ok(Some(c as u16))
             }
             TAG_MIXED => {
+                if let Some((offsets, bytes)) = s.compact {
+                    let q = (x % L2_STEP_E7, y % L2_STEP_E7);
+                    let hit = boundary::scan(
+                        boundary::cell(offsets, bytes, (c & !TAG_MASK) as usize)?,
+                        (x - q.0, y - q.1),
+                        usize::MAX,
+                        Some(q),
+                        None,
+                    )?;
+                    if hit.is_some() {
+                        *w |= W::BOUNDARY_POLYGON_EVALUATED
+                    }
+                    return Ok(hit);
+                }
                 let cell = at(s.cells, (c & !TAG_MASK) as usize)?;
                 for p in span(s.polys, cell.poly_offset, cell.poly_count).ok_or(Bounds)? {
                     if p.flags != 0 && !margin {
@@ -283,7 +294,7 @@ impl Dict<'_> {
                 let mut right = band.end;
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    if *at(v.lat, row(mid)?)? < q.y {
+                    if v.coord(row(mid)?).ok_or(Bounds)?.lat_e7 < q.y {
                         left = mid + 1
                     } else {
                         right = mid
@@ -299,7 +310,7 @@ impl Dict<'_> {
                         side.next()
                     } {
                         let t = row(i)?;
-                        let dy = (*at(v.lat, t)? as f64 - q.y as f64) * q.ky;
+                        let dy = (v.coord(t).ok_or(Bounds)?.lat_e7 as f64 - q.y as f64) * q.ky;
                         if dy * dy > q.limit {
                             break;
                         }

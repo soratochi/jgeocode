@@ -1,7 +1,42 @@
 use super::*;
+#[derive(Clone, Copy)]
+pub(super) enum Grid<'a> {
+    Full(&'a [u32]),
+    Small(&'a [u16], &'a [u32]),
+}
+impl<'a> Grid<'a> {
+    fn read(s: &'a [u8], small: bool) -> Result<Self, HeaderError> {
+        if small {
+            let ids = column::<u16>(s, 0)?;
+            let rank = column(s, 1)?;
+            compact::check_rank(rank, ids.len(), |i| ids[i] == 1)?;
+            Ok(Self::Small(ids, rank))
+        } else {
+            Ok(Self::Full(column(s, 0)?))
+        }
+    }
+    fn len(self) -> usize {
+        match self {
+            Self::Full(g) => g.len(),
+            Self::Small(g, _) => g.len(),
+        }
+    }
+    pub(super) fn get(self, i: usize) -> Result<u32, HeaderError> {
+        Ok(match self {
+            Self::Full(g) => *at(g, i)?,
+            Self::Small(g, r) => match *at(g, i)? {
+                0 => 0,
+                1 => TAG_MIXED | compact::rank(r, i).ok_or(Bounds)? as u32,
+                2 => TAG_INLAND | u16::MAX as u32,
+                v => TAG_INLAND | (v - 3) as u32,
+            },
+        })
+    }
+}
 pub(super) struct Spatial<'a> {
-    pub l1: &'a [u32],
-    pub l2: &'a [u32],
+    pub l1: Grid<'a>,
+    pub l2: Grid<'a>,
+    pub compact: Option<(&'a [u32], &'a [u8])>,
     pub cells: &'a [BoundaryCellHeader],
     pub polys: &'a [BoundaryPolyHeader],
     pub rings: &'a [BoundaryRing],
@@ -92,7 +127,11 @@ impl<'a> Spatial<'a> {
             let mut prev = None;
             for i in ids {
                 let t = index.town(towns.start, i)?;
-                let key = (*at(v.lat, t)?, *at(v.lon, t)?, t);
+                let key = (
+                    v.coord(t).ok_or(Bounds)?.lat_e7,
+                    v.coord(t).ok_or(Bounds)?.lon_e7,
+                    t,
+                );
                 if !towns.contains(&t)
                     || *at(v.parents, t)? as usize != m
                     || *at(v.flags, t)? & 14 == 0
@@ -112,13 +151,19 @@ impl<'a> Spatial<'a> {
             return Ok(None);
         }
         let g = d.section(BoundaryGeom)?;
+        let small = present(TrieTownFC);
         let mut s = Self {
-            l1: column(d.section(GridL1)?, 0)?,
-            l2: column(d.section(GridL2)?, 0)?,
-            cells: column(g, 0)?,
-            polys: column(g, 1)?,
-            rings: column(g, 2)?,
-            vertices: column(g, 3)?,
+            compact: if small {
+                Some((column(g, 0)?, column(g, 1)?))
+            } else {
+                None
+            },
+            l1: Grid::read(d.section(GridL1)?, small)?,
+            l2: Grid::read(d.section(GridL2)?, small)?,
+            cells: if small { &[] } else { column(g, 0)? },
+            polys: if small { &[] } else { column(g, 1)? },
+            rings: if small { &[] } else { column(g, 2)? },
+            vertices: if small { &[] } else { column(g, 3)? },
             index: None,
             latitude: if present(TownLatIndex) {
                 let section = d.section(TownLatIndex)?;
@@ -142,8 +187,52 @@ impl<'a> Spatial<'a> {
         let check = |ok| if ok { Ok(()) } else { Err(InvalidIndex) };
         let valid = |m: u16| m == u16::MAX || (m as usize) < v.lg.len();
         check(self.l1.len() == L1_ROWS * L1_COLS && self.l2.len() % 256 == 0)?;
-        for (grid, count) in [(self.l1, self.l2.len() / 256), (self.l2, self.cells.len())] {
-            for &c in grid {
+        let cells = if let Some((offsets, b)) = self.compact {
+            check(
+                offsets.first() == Some(&0)
+                    && offsets.last().copied().map(|x| x as usize) == Some(b.len()),
+            )?;
+            let mut count = 0;
+            for i in 0..self.l1.len() {
+                let a = self.l1.get(i)?;
+                if a & TAG_MASK != TAG_MIXED {
+                    continue;
+                }
+                let block = (a & !TAG_MASK) as usize;
+                for j in 0..256 {
+                    let t = self.l2.get(
+                        block
+                            .checked_mul(256)
+                            .and_then(|x| x.checked_add(j))
+                            .ok_or(Bounds)?,
+                    )?;
+                    if t & TAG_MASK != TAG_MIXED {
+                        continue;
+                    }
+                    let org = (
+                        ((i % L1_COLS * 16 + j % 16) as i32) * L2_STEP_E7,
+                        ((i / L1_COLS * 16 + j / 16) as i32) * L2_STEP_E7,
+                    );
+                    boundary::scan(
+                        boundary::cell(offsets, b, count)?,
+                        org,
+                        v.lg.len(),
+                        None,
+                        None,
+                    )?;
+                    count += 1;
+                }
+            }
+            check(count + 1 == offsets.len())?;
+            count
+        } else {
+            self.cells.len()
+        };
+        for (grid, count) in [(self.l1, self.l2.len() / 256), (self.l2, cells)] {
+            let mut mixed = 0;
+            for i in 0..grid.len() {
+                let c = grid.get(i)?;
+                mixed += usize::from(c & TAG_MASK == TAG_MIXED);
                 check(match c & TAG_MASK {
                     TAG_SEA => c == 0,
                     TAG_INLAND => {
@@ -154,6 +243,9 @@ impl<'a> Spatial<'a> {
                     TAG_MIXED => ((c & !TAG_MASK) as usize) < count,
                     _ => false,
                 })?
+            }
+            if self.compact.is_some() {
+                check(mixed == count)?
             }
         }
         for c in self.cells {

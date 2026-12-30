@@ -45,11 +45,11 @@ fn zero_alloc() {
         COUNT.store(0, Relaxed);
         let result = d.geocode("試験市本町1");
         let allocations = COUNT.load(Relaxed);
+        assert_eq!(allocations, 0);
         if n == 32 {
             assert!(
                 matches!(result.status,GeocodeStatus::Resolved(a) if a.match_level==MatchLevel::Block)
             );
-            assert_eq!(allocations, 0)
         } else {
             assert!(
                 matches!(result.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count==33&&a.reason==AmbiguityReason::MultipleMunicipalities&&a.candidates.len()==16)
@@ -105,6 +105,52 @@ fn zero_alloc() {
         assert_eq!(COUNT.load(Relaxed), 0)
     }
 
+    // More than two buckets share a prefix. Compare the entire result,
+    // including competing IDs, warning bits, offsets and ordering.
+    let src = std::path::Path::new("../../eval/fixtures/reverse_dict");
+    let dir = std::env::temp_dir().join(format!("jgeocode-fc-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for file in ["source.json", "boundary.geojson"] {
+        std::fs::copy(src.join(file), dir.join(file)).unwrap();
+    }
+    let mut csv = std::fs::read_to_string(src.join("abr.csv")).unwrap();
+    csv = csv.trim_end().to_string();
+    csv.push('\n');
+    for i in 100..180 {
+        let key = match i {
+            100 => "本町".into(),
+            101 | 102 => "本町東".into(),
+            _ => format!("本町丘{i}"),
+        };
+        csv += &row(131041, "新宿区", i, &key);
+    }
+    std::fs::write(dir.join("abr.csv"), csv).unwrap();
+    let da = jgeocode_builder::build_profile(&dir, true, None)
+        .unwrap()
+        .bytes;
+    let mut fc = std::io::Cursor::new(Vec::new());
+    jgeocode_builder::build_compact(&dir, &mut fc, &mut std::io::sink()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let da = Dict::open_verified(&da).unwrap();
+    let fc = Dict::open_verified(fc.get_ref()).unwrap();
+    for s in [
+        "新宿区本町1",
+        "新宿区本町東1",
+        "新宿区 本町東１",
+        "新宿区本\u{fe0f}町東1",
+        "新宿区本町\u{e0100}丘１７９-2",
+        "新宿区本 町東1",
+        "新宿区本町丘150番",
+    ] {
+        let expected = da.try_forward(s).unwrap();
+        COUNT.store(0, Relaxed);
+        let got = std::hint::black_box(fc.try_forward(s)).unwrap();
+        assert_eq!(COUNT.load(Relaxed), 0);
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+    }
+    assert!(
+        matches!(fc.geocode("新宿区本町東1").status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count==2)
+    );
     #[cfg(feature = "reverse")]
     {
         use jgeocode_core::{ReverseOptions, ReverseStatus::*};
@@ -114,11 +160,21 @@ fn zero_alloc() {
             Unsupported
         ));
         assert_eq!(COUNT.load(Relaxed), 0);
-        for lite in [false, true] {
-            let bytes =
+        for (lite, compact) in [(false, false), (true, false), (true, true)] {
+            let bytes = if compact {
+                let mut out = std::io::Cursor::new(Vec::new());
+                jgeocode_builder::build_compact(
+                    "../../eval/fixtures/reverse_dict".as_ref(),
+                    &mut out,
+                    &mut std::io::sink(),
+                )
+                .unwrap();
+                out.into_inner()
+            } else {
                 jgeocode_builder::build_profile("../../eval/fixtures/reverse_dict", lite, None)
                     .unwrap()
-                    .bytes;
+                    .bytes
+            };
             let dict = Dict::open_verified(&bytes).unwrap();
             if lite {
                 assert!(
@@ -137,7 +193,7 @@ fn zero_alloc() {
             for (y, x, status) in [
                 (35.6895, 139.6917, 0),
                 (27.10002, 142.20002, 0),
-                (35.61, 139.77, 0),
+                (35.61, 139.77, if compact { 1 } else { 0 }), // margin-only point
                 (35.4, 139.85, 1),
                 (33.94, 135.94, 2),
                 (33.94, 135.94, 5),

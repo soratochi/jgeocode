@@ -1,3 +1,5 @@
+pub mod boundary;
+pub mod compact;
 #[cfg(not(target_endian = "little"))]
 compile_error!("little-endian target required");
 use bytemuck::{Pod, Zeroable};
@@ -139,10 +141,12 @@ pub enum SectionKind {
     /// Optional v1 Lite CSR: u32 offsets and latitude-ordered local row IDs.
     /// IDs are u16 unless any municipality has more than 65536 town rows.
     TownLatIndex,
+    /// Raw v2 compact municipality directory + 32-key front-coded buckets.
+    TrieTownFC,
 }
 bitflags::bitflags! {
 #[derive(Debug,Clone,Copy)]
-pub struct ProfileFlags:u32{const HAS_BLOCK=1;const HAS_RSDT=2;const HAS_REV=4;const CHUNKED=8;}
+pub struct ProfileFlags:u32{const HAS_BLOCK=1;const HAS_RSDT=2;const HAS_REV=4;const CHUNKED=8;const COMPACT=16;}
 }
 pub const PREF_OMITTED: u16 = 1;
 pub const WARD_OMITTED: u16 = 4;
@@ -201,7 +205,7 @@ pub fn seal(data: &mut [u8], mut header: FileHeader) -> Result<(), HeaderError> 
         return Err(Bounds);
     }
     header.magic = MAGIC;
-    header.format_major = 1;
+    header.format_major = raw_version(header.profile_flags);
     header.total_file_size = data.len() as u64;
     header.content_xxh3_64 = xxhash_rust::xxh3::xxh3_64(&data[64..]);
     header.header_crc32 = crc32fast::hash(&bytemuck::bytes_of(&header)[..60]);
@@ -234,7 +238,7 @@ pub fn inspect_prefix(
     if h.total_file_size != file_size {
         return Err(Bounds);
     }
-    if h.format_major != 1 {
+    if h.format_major != raw_version(h.profile_flags) {
         return Err(Unsupported);
     }
     let end = 64 + usize::from(h.section_count) * 32;
@@ -454,6 +458,13 @@ fn spatial_sizes() {
     );
 }
 
+pub fn raw_version(flags: u32) -> u16 {
+    if flags & ProfileFlags::COMPACT.bits() != 0 {
+        2
+    } else {
+        1
+    }
+}
 impl ProfileFlags {
     /// Validate the optional section groups before constructing any views.
     /// HAS_REV denotes the grid. Legacy Lite files can include forward
@@ -463,7 +474,13 @@ impl ProfileFlags {
         let block = self.contains(Self::HAS_BLOCK);
         let rsdt = self.contains(Self::HAS_RSDT);
         let rev = self.contains(Self::HAS_REV);
-        block == present(BlockSoA)
+        let compact = self.contains(Self::COMPACT);
+        compact == present(TrieTownFC)
+            && (!compact
+                || (self.bits() == (Self::COMPACT | Self::HAS_REV).bits()
+                    && present(TownLatIndex)
+                    && !present(TrieTown)))
+            && block == present(BlockSoA)
             && rsdt == present(RsdtSoA)
             && (!rsdt || block)
             && block == present(CoordOverflow)

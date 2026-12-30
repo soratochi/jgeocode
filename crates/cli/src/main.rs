@@ -7,8 +7,9 @@ use std::{env, fs, path::Path, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "jgeocode — オフライン日本住所検索
   pack <input.jagc> <output.jagcp> [--level 3|9|19] [--threads N] [--json]
+    compact: JGPK v2 (default level 19), other profiles: JGPK v1 (default level 9)
   unpack <input.jagcp> <output.jagc> [--threads N] [--verify] [--json]
-  build [--profile lite|standard] <source-dir> <file.jagc>
+  build [--profile lite|standard|compact] <source-dir> <file.jagc>
   bench [--mode reverse|forward] [--json] [--verify] <file.jagc> [addresses.txt]  (UTF-8、1行1住所、省略時は合成負荷)
   forward [--verify] [--json] <file.jagc> <address>
   attribution [--verify] <file.jagc>
@@ -81,7 +82,12 @@ impl Drop for Pending {
         let _ = fs::remove_file(&self.0);
     }
 }
-fn build_checked(path: &Path, lite: bool, out: &Path) -> Result<jgeocode_builder::Build> {
+fn build_checked(
+    path: &Path,
+    lite: bool,
+    compact: bool,
+    out: &Path,
+) -> Result<jgeocode_builder::Build> {
     let tmp = out.with_extension(format!("jagc.{}.part", std::process::id()));
     let mut options = fs::OpenOptions::new();
     #[cfg(windows)]
@@ -96,7 +102,11 @@ fn build_checked(path: &Path, lite: bool, out: &Path) -> Result<jgeocode_builder
     let log_file = fs::File::create_new(&log_path)?;
     let staged_log = Pending(log_path);
     let mut log = std::io::BufWriter::new(log_file);
-    let result = jgeocode_builder::build_with_log(path, lite, &file, &mut log)?;
+    let result = if compact {
+        jgeocode_builder::build_compact(path, &file, &mut log)?
+    } else {
+        jgeocode_builder::build_with_log(path, lite, &file, &mut log)?
+    };
     log.flush()?;
     drop(log);
     {
@@ -145,7 +155,7 @@ fn run() -> Result<()> {
         "verify" | "attribution" => 1,
         _ => return Err(format!("unknown command {cmd}").into()),
     };
-    let mut level = 9;
+    let mut level = None;
     let mut threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(6);
@@ -153,6 +163,7 @@ fn run() -> Result<()> {
     let mut as_json = false;
     let mut options = ReverseOptions::default();
     let mut lite = false;
+    let mut compact = false;
     let mut reverse = false;
     let mut args = std::mem::take(&mut rest).into_iter();
     while let Some(arg) = args.next() {
@@ -167,12 +178,12 @@ fn run() -> Result<()> {
         };
         match (cmd.as_str(), flag) {
             ("pack", "--level") => {
-                level = match value()?.as_str() {
+                level = Some(match value()?.as_str() {
                     "3" => 3,
                     "9" => 9,
                     "19" => 19,
                     _ => return Err("invalid --level (3, 9, 19)".into()),
-                };
+                });
             }
             ("pack" | "unpack", "--threads") => {
                 threads = value()?
@@ -182,7 +193,12 @@ fn run() -> Result<()> {
                     .ok_or("invalid --threads (1..8)")?;
             }
             ("build", "--profile") => {
+                compact = false;
                 lite = match value()?.as_str() {
+                    "compact" => {
+                        compact = true;
+                        true
+                    }
                     "lite" => true,
                     "standard" => false,
                     v => return Err(format!("invalid --profile {v}").into()),
@@ -230,7 +246,11 @@ fn run() -> Result<()> {
         return pack::run(
             path,
             Path::new(&rest[1]),
-            (cmd == "pack").then_some(level),
+            if cmd == "pack" {
+                pack::Mode::Pack(level)
+            } else {
+                pack::Mode::Unpack
+            },
             threads,
             verify,
             as_json,
@@ -255,7 +275,7 @@ fn run() -> Result<()> {
             )
             .into());
         }
-        let mut result = build_checked(path, lite, out)?;
+        let mut result = build_checked(path, lite, compact, out)?;
         result.audit["smoke"] = json!({"verified":true});
         fs::write(
             out.with_file_name("build_audit.json"),
@@ -298,8 +318,23 @@ fn run() -> Result<()> {
         "bench" => bench::run(&d, rest.get(1), as_json, reverse)?,
         "verify" | "attribution" => {
             let meta: Value = serde_json::from_str(d.metadata()?)?;
+            if d.header().format_major == 2
+                && (meta["profile"] != "compact"
+                    || meta["source"]["profile"] != "compact"
+                    || meta["source"]["boundary_tolerance_m"] != 10
+                    || meta["source"]["coastline_margin_m"] != 0)
+            {
+                return Err("invalid compact boundary metadata".into());
+            }
             if cmd == "verify" {
-                println!("OK {:016x}", d.header().content_xxh3_64)
+                if d.header().format_major == 2 {
+                    println!(
+                        "OK {:016x} compact boundary_tolerance_m=10 coastline_margin_m=0",
+                        d.header().content_xxh3_64
+                    )
+                } else {
+                    println!("OK {:016x}", d.header().content_xxh3_64)
+                }
             } else {
                 println!("{}", serde_json::to_string_pretty(&meta["source"])?)
             }

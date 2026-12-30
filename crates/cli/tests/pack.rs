@@ -130,5 +130,85 @@ fn package_roundtrip_and_rejection() {
     reject(&extra);
     run(&["unpack", "bad.jagcp", "back.jagc"], false);
     assert_eq!(fs::read(dir.join("back.jagc")).unwrap(), bytes);
+    let source = fs::canonicalize("../../eval/fixtures/reverse_dict").unwrap();
+    run(
+        &[
+            "build",
+            "--profile",
+            "compact",
+            source.to_str().unwrap(),
+            "c.jagc",
+        ],
+        true,
+    );
+    let raw = fs::read(dir.join("c.jagc")).unwrap();
+    let (header, entries) = inspect(&raw, true).unwrap();
+    assert_eq!(header.format_major, 2);
+    let fc = entries
+        .iter()
+        .find(|e| e.section_id == jgeocode_format::SectionKind::TrieTownFC as u16)
+        .unwrap()
+        .offset as usize;
+    let mut broken = raw.clone();
+    broken[fc + 8..fc + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    seal(&mut broken, header).unwrap();
+    assert!(jgeocode_core::Dict::open(&broken).is_err());
+    assert!(jgeocode_core::Dict::open_verified(&broken).is_err());
+    // Keep the same input directory and vary only the build worker count.
+    for workers in ["1", "3"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jgeocode"))
+            .current_dir(&dir)
+            .env("RAYON_NUM_THREADS", workers)
+            .args([
+                "build",
+                "--profile=compact",
+                source.to_str().unwrap(),
+                &format!("t{workers}.jagc"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(raw, fs::read(dir.join(format!("t{workers}.jagc"))).unwrap());
+    }
+    assert!(run(&["verify", "c.jagc"], true).contains("boundary_tolerance_m=10"));
+    let attr: serde_json::Value =
+        serde_json::from_str(&run(&["attribution", "c.jagc"], true)).unwrap();
+    assert_eq!(attr["profile"], "compact");
+    assert_eq!(attr["coastline_margin_m"], 0);
+    let default = run(&["pack", "c.jagc", "default.jagcp", "--json"], true);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&default).unwrap()["level"],
+        19
+    );
+    run(&["pack", "c.jagc", "no.jagcp", "--level", "11"], false);
+    for (file, threads) in [("a.jagcp", "1"), ("b.jagcp", "4")] {
+        run(
+            &["pack", "c.jagc", file, "--level", "3", "--threads", threads],
+            true,
+        );
+    }
+    let v2 = fs::read(dir.join("a.jagcp")).unwrap();
+    assert_eq!(v2, fs::read(dir.join("b.jagcp")).unwrap());
+    assert_eq!(&v2[..6], b"JGPK\x02\0");
+    run(&["unpack", "a.jagcp", "c2.jagc", "--verify"], true);
+    assert_eq!(fs::read(dir.join("c2.jagc")).unwrap(), raw);
+    let n = jgeocode_format::compact::word(&v2, 12).unwrap();
+    for pos in [8, 16, 64 + 20 * (n - 1) + 4, 64 + 8, 64 + 12, v2.len() - 1] {
+        let mut corrupt = v2.clone();
+        if pos == 8 || pos == 72 {
+            corrupt[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes())
+        } else {
+            corrupt[pos] ^= 255
+        }
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&corrupt[..60]);
+        crc.update(&corrupt[64..64 + n * 20]);
+        corrupt[60..64].copy_from_slice(&crc.finalize().to_le_bytes());
+        reject(&corrupt)
+    }
     fs::remove_dir_all(dir).unwrap();
 }
