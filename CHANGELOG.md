@@ -11,7 +11,7 @@
 - `jgeocode-builder` のストリーミング処理。全国 47 都道府県・1,898 自治体、街区・地番 178,953,861 件、住居 21,977,712 件のフル版でピーク 3.221 GB。Lite・住居版は 6 / 7 スレッドで辞書 SHA-256 が一致。
 - Lite（283.4 MB）、Standard 住居版（970.9 MB）、Standard フル版（6.260 GB）。Lite の自治体別緯度順索引 `TownLatIndex` により未整列の逆引き P99 を 26.2 µs から 1.8 µs に短縮。
 - 完全可逆な JGPK v1（`.jagcp`）と CLI の `pack` / `unpack`。宣言長と展開窓を制限して過大展開を防止。全国フル版の Level 19 は 1,438.9 MB、展開 14.6 秒（SHA-256 照合を含み追加の構造検証を除く）。3 辞書 × 3 レベルで復元後の SHA-256 が一致。
-- ABR 市域外座標の監査と任意隔離、ISJ の市域・ABR 基準・基準欠損時の町字別中央値による判定。`verify`、`attribution`、`bench` を含む CLI。配布対象はソースと CLI バイナリ。原典・構築済み辞書は同梱しない。
+- ABR 市域外座標の監査と任意隔離、ISJ の市域・ABR 基準・基準欠損時の町字別中央値による判定。`verify`、`attribution`、`bench` を含む CLI。配布対象はソースと Linux x86_64（GNU）・Windows x86_64（MSVC）向けの CLI バイナリ。原典・構築済み辞書は同梱しない。
 
 ### Verified Nationwide Baseline (47 Prefectures)
 
@@ -19,6 +19,7 @@
 
 ### Known Limitations / Planned for v0.2
 
+- macOS ARM64 の事前ビルドバイナリはランナー供給状況の改善後に追加予定。v0.1.0 では macOS（Apple Silicon / Intel）は Rust 1.85.1 以上と C コンパイラを用意し、`cargo build --release -p jgeocode-cli` でソースからビルドする。
 - L-04。住居表示と地番を厳密に分離するため、住居表示実施区域の地番検索には未対応。
 - 海岸マージンの省略、境界の強い簡略化や量子化を選べる 20 MB 未満のプロファイルは v0.2 以降に検討。
 - ISJ Stage B の候補が 1 件なら中央値はその点自身となり、独立した位置検証にはならない。
