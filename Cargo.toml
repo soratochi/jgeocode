@@ -5,13 +5,19 @@ members = [
     "crates/core",
     "crates/builder",
     "crates/cli",
-    # "crates/server", # Phase 4で有効化
 ]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.85.1"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/soratochi/jgeocode"
+homepage = "https://github.com/soratochi/jgeocode"
+description = "Offline forward and reverse geocoding for Japanese addresses"
+keywords = ["japan", "address", "geocoding", "reverse-geocoding", "offline"]
+categories = ["science::geo"]
+readme = "README.md"
+
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 bitflags = "2"
