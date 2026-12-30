@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description.workspace = true
 
 [dependencies]
-jgeocode-format = {path = "../format"}
+jgeocode-format = { path = "../format", version = "=0.1.0" }
 arrayvec.workspace = true
 bitflags.workspace = true
 bytemuck.workspace = true
@@ -20,5 +26,5 @@ reverse = []
 [dev-dependencies]
 sha2.workspace = true
 proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
-jgeocode-builder = {path = "../builder",  default-features = false}
+jgeocode-builder = { path = "../builder", version = "=0.1.0", default-features = false }
 serde_json.workspace = true

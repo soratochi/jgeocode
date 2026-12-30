@@ -1,0 +1,147 @@
+name: Release CLI
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - id: version
+        name: Validate workspace version and release notes
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+          root = pathlib.Path(".")
+          ws = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+          version = ws["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Expected a stable version")
+          for member in ws["members"]:
+              pkg = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]
+              if pkg["version"] != {"workspace": True}:
+                  raise SystemExit("Member must inherit the workspace version")
+          tag = "v" + version
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] != "refs/tags/" + tag:
+              raise SystemExit("Tag does not match Cargo.toml")
+          log = (root / "CHANGELOG.md").read_text(encoding="utf8")
+          if not re.search(r"^## \[" + re.escape(version) + r"\](?: - .*)?$", log, re.M):
+              raise SystemExit("Missing changelog section")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("tag=" + tag, file=output)
+          PY
+      - name: Test and verify synthetic dictionary
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 test --workspace --locked
+          cargo +1.85.1 run --locked -p jgeocode-cli -- build eval/fixtures/reverse_dict target/demo.jagc
+          target/debug/jgeocode verify target/demo.jagc
+
+  build:
+    needs: gate
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.gate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build, smoke-test and archive only the CLI and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.85.1 --profile minimal --target "$TARGET"
+          cargo +1.85.1 build --locked --release --target "$TARGET" -p jgeocode-cli
+          name="jgeocode-$TAG-$TARGET"
+          bin=jgeocode
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=jgeocode.exe; fi
+          exe="target/$TARGET/release/$bin"
+          "$exe" --version
+          "$exe" build eval/fixtures/reverse_dict target/test.jagc
+          "$exe" verify target/test.jagc
+          mkdir "$name" dist
+          cp "$exe" LICENSE-MIT LICENSE-APACHE "$name/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -c "dist/$name.zip" "$name"
+          else
+            tar -czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  bundle:
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist
+      - name: Check artifact set and generate SHA-256 sums
+        working-directory: dist
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          set -eu
+          test "$(find . -mindepth 1 | wc -l)" -eq 3
+          sha256sum "jgeocode-$TAG-aarch64-apple-darwin.tar.gz" \
+            "jgeocode-$TAG-x86_64-pc-windows-msvc.zip" \
+            "jgeocode-$TAG-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, bundle]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: release-assets
+          path: dist
+      - name: Create draft from the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          set -eu
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          awk -v heading="[${TAG#v}]" '/^## / {show=($2 == heading)} show' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "jgeocode $TAG" --notes-file notes.md dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt

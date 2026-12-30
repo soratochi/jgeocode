@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Command-line tools for offline Japanese geocoding and dictionary distribution"
 
 [dependencies]
-jgeocode-core = {path = "../core", default-features=false}
-jgeocode-builder = {path = "../builder"}
+jgeocode-core = { path = "../core", version = "=0.1.0", default-features = false }
+jgeocode-builder = { path = "../builder", version = "=0.1.0" }
 serde_json.workspace = true
-jgeocode-format = {path="../format"}
+jgeocode-format = { path = "../format", version = "=0.1.0" }
 bytemuck.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true
