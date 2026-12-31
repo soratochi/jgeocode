@@ -33,6 +33,57 @@ fn help() {
     cli(&["unknown"], false);
 }
 #[test]
+fn polygon_and_multipolygon_require_closed_rings() {
+    use serde_json::{Value, json};
+    let dir = std::env::temp_dir().join(format!("jgeocode-rings-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let base = std::path::Path::new("../../eval/fixtures/reverse_dict");
+    for name in ["source.json", "abr.csv"] {
+        fs::copy(base.join(name), dir.join(name)).unwrap();
+    }
+    let mut data: Value =
+        serde_json::from_slice(&fs::read(base.join("boundary.geojson")).unwrap()).unwrap();
+    let multi = data["features"][0]["geometry"].clone();
+    let polygon = json!({"type":"Polygon", "coordinates":multi["coordinates"][0]});
+    let out = dir.join("test.jagc");
+    let mut check = |geometry: &Value, error: Option<&str>| {
+        data["features"][0]["geometry"] = geometry.clone();
+        fs::write(dir.join("boundary.geojson"), data.to_string()).unwrap();
+        for profile in ["compact", "lite"] {
+            let path = out.to_str().unwrap();
+            let msg = cli(
+                &["build", "--profile", profile, dir.to_str().unwrap(), path],
+                error.is_none(),
+            );
+            if let Some(reason) = error {
+                assert!(msg.contains(reason), "{profile}: {msg}");
+                assert!(!out.exists());
+            } else {
+                cli(&["verify", path], true);
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    };
+    for shape in [&polygon, &multi] {
+        check(shape, None);
+        for index in [0, 1] {
+            let mut open = shape.clone();
+            let rings = if open["type"] == "MultiPolygon" {
+                &mut open["coordinates"][0]
+            } else {
+                &mut open["coordinates"]
+            };
+            rings[index].as_array_mut().unwrap().pop();
+            check(&open, Some("unclosed ring"));
+        }
+    }
+    let mut later = multi.clone();
+    later["coordinates"][1][0].as_array_mut().unwrap().pop();
+    check(&later, Some("unclosed ring"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn policies() {
     let dir = std::env::temp_dir().join(format!("jgeocode-opts-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
