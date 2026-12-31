@@ -56,7 +56,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          - os: macos-26
+          - os: macos-15-intel  # Temporarily cross-compile for Apple Silicon.
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
@@ -79,19 +79,31 @@ jobs:
           bin=jgeocode
           if [[ "$RUNNER_OS" == Windows ]]; then bin=jgeocode.exe; fi
           exe="target/$TARGET/release/$bin"
-          "$exe" --version
           if [[ "$RUNNER_OS" == macOS ]]; then
-            test "$("$exe" --version)" = "jgeocode ${TAG#v}"
-            "$exe" --help
-            file "$exe" | grep -E 'Mach-O .*executable arm64'
+            file "$exe" | grep -F 'Mach-O 64-bit executable arm64'
+            archs=$(lipo -archs "$exe")
+            echo "lipo -archs: $archs"
+            test "$archs" = arm64
             build_info=$(vtool -show-build "$exe")
             printf '%s\n' "$build_info"
-            otool -L "$exe"
             grep -Eq '^[[:space:]]*minos[[:space:]]+11\.0(\.0)?$' <<< "$build_info"
+            otool -L "$exe" | awk '
+              { print }
+              NR > 1 && ($1 !~ /^\/(usr\/lib|System\/Library)\// || $1 ~ /\/\.\.(\/|$)/) { bad = 1 }
+              END { exit (NR < 2 || bad) }'
             export COPYFILE_DISABLE=1
           fi
-          "$exe" build eval/fixtures/reverse_dict target/test.jagc
-          "$exe" verify target/test.jagc
+          if [[ "$RUNNER_OS" != macOS || "$(uname -m)" == arm64 ]]; then
+            "$exe" --version
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              test "$("$exe" --version)" = "jgeocode ${TAG#v}"
+              "$exe" --help
+            fi
+            "$exe" build eval/fixtures/reverse_dict target/test.jagc
+            "$exe" verify target/test.jagc
+          else
+            echo "Skipping runtime smoke test on cross-compile host ($(uname -m))"
+          fi
           mkdir "$name" dist
           cp "$exe" LICENSE-MIT LICENSE-APACHE "$name/"
           if [[ "$RUNNER_OS" == Windows ]]; then
