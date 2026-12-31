@@ -3,6 +3,13 @@
 変更履歴は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に沿って記録します。
 公開日が確定するまでは日付を付けていません。
 
+## [0.2.1] - Unreleased
+
+### Added
+
+- GitHub Releases の CLI 配布対象に macOS ARM64（`aarch64-apple-darwin`）を追加した。`macos-15` でビルドする。
+- コアエンジン、CLI の動作、辞書形式（Raw v1/v2・JGPK v1/v2）、Rust API に変更はなく、0.2.0 と完全互換。
+
 ## [0.2.0] - Unreleased
 
 ### Added

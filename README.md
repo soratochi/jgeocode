@@ -2,7 +2,7 @@
 
 日本の住所と座標をオフラインで相互検索する Rust ライブラリと CLI です。住所は一致した階層と未消費の原文を返し、複数の候補があれば曖昧な結果として返します。逆引きは自治体境界を先に判定し、辞書に海岸マージンがある場合はそれも考慮します。Raw 辞書は mmap で直接参照でき、検索ホットパスでヒープを確保しません。
 
-**v0.2.0** はソースコードと Linux x86_64・Windows x86_64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
+**v0.2.1** はソースコードと Linux x86_64 GNU・Windows x86_64 MSVC・macOS ARM64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
 
 [変更履歴](CHANGELOG.md) · [全国計測値](eval/baselines/perf_baseline.json) · [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE)
 
@@ -225,8 +225,10 @@ ISJ 補完ではまず市域外を隔離する。次に同一町字の市域内 
 
 ## CLI アーカイブの確認
 
-[リリースワークフロー](.github/workflows/release.yml) は v0.2.0 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）と Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
+[リリースワークフロー](.github/workflows/release.yml) は v0.2.1 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）、Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）、macOS ARM64（`aarch64-apple-darwin`、`.tar.gz`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
 
-macOS（Apple Silicon / Intel）やその他の環境では Rust 1.85.1 以上と C コンパイラを用意し、ソースのルートで `cargo build --release -p jgeocode-cli` を実行してください。
+macOS ARM64 版は Developer ID による署名・公証を行っていません。配布元を確認し、SHA-256 が一致した場合に限り、ブラウザから取得した実行ファイルが Gatekeeper にブロックされた際は、展開先で `xattr -d com.apple.quarantine ./jgeocode` を実行できます。
+
+Intel Mac（`x86_64-apple-darwin`）やその他の環境では Rust 1.85.1 以上と C コンパイラを用意し、ソースのルートで `cargo build --release -p jgeocode-cli` を実行してください。
 
 手動実行は `release-assets` の生成までです。ワークスペースの版と一致する `v*` タグの push 時のみ、テストと辞書検証の後に変更履歴を抜粋した GitHub Release のドラフトを作成します。辞書・原典・テスト出力はアーカイブに含めません。
