@@ -94,7 +94,46 @@ fn ranked<'i>(
     }
     v
 }
-type Towns = Candidates<TownCand, 64>;
+const TOWN_WINDOW: usize = 64;
+type Towns = Candidates<TownCand, TOWN_WINDOW>;
+type TownKey = (u16, Option<u32>, usize);
+
+impl TownCand {
+    fn key(&self) -> TownKey {
+        (self.muni.m, self.t, self.end)
+    }
+}
+
+// Ranking may evict a key before its next occurrence. Only on overflow,
+// replay the same survivors and keep the smallest 64 distinct unseen keys.
+#[inline(never)]
+fn count_distinct_towns(mut replay: impl FnMut(&mut dyn FnMut(TownKey))) -> u16 {
+    let mut after = None;
+    let mut count = 0u16;
+    loop {
+        let mut keys = ArrayVec::<TownKey, TOWN_WINDOW>::new();
+        replay(&mut |key| {
+            if after.is_some_and(|last| key <= last) {
+                return;
+            }
+            if let Err(pos) = keys.binary_search(&key) {
+                if pos < TOWN_WINDOW {
+                    if keys.is_full() {
+                        keys.pop();
+                    }
+                    keys.insert(pos, key);
+                }
+            }
+        });
+        count = count.saturating_add(keys.len() as u16);
+        if !keys.is_full() || count == u16::MAX {
+            return count;
+        }
+        // Each full pass advances the exclusive lower bound by 64 keys.
+        after = keys.last().copied();
+    }
+}
+
 pub(super) fn source(f: u8) -> CoordSource {
     match (f & 14) >> 1 {
         1 => CoordSource::AbrRsdt,
@@ -228,7 +267,7 @@ impl View<'_> {
             },
         );
     }
-    fn towns_for(&self, s: &Scan, m: MuniCand, out: &mut Towns) {
+    fn towns_for(&self, s: &Scan, m: MuniCand, mut emit: impl FnMut(TownCand)) {
         // First pass determines dominance without retaining discarded prefixes.
         // Reuse the small common case for front-coded keys. Overflow and
         // Kyoto street retries retain the original two-pass enumeration.
@@ -275,7 +314,7 @@ impl View<'_> {
         }
         if !best.0 && starts(s.rest(m.end)) {
             if let Some(&t) = self.empty.get(m.m as usize).filter(|&&t| t != u32::MAX) {
-                out.push(TownCand {
+                emit(TownCand {
                     t: Some(t),
                     ..m.alone()
                 });
@@ -299,23 +338,7 @@ impl View<'_> {
                     return;
                 }
             }
-            if !out
-                .iter()
-                .any(|b| b.muni.m == m.m && b.t == c.t && b.end == c.end)
-            {
-                // Keep the best bounded window even when a later match ranks first.
-                if out.fixed.is_full() {
-                    let score = |x: &TownCand| self.resolve(s, *x).as_ref().map(rank);
-                    if let Some(worst) = out.fixed.iter_mut().max_by_key(|x| score(x)) {
-                        if score(&c) < score(worst) {
-                            *worst = c
-                        }
-                    }
-                    out.overflow += 1;
-                } else {
-                    out.push(c)
-                }
-            }
+            emit(c)
         };
         if replay {
             cache.into_iter().for_each(collect)
@@ -381,16 +404,37 @@ impl View<'_> {
             return;
         }
         let mut all = Towns::new();
-        for &m in munis.iter() {
-            // An explicit ward closes the city-only omission branch, including sibling wards.
-            if m.w.contains(W::WARD_INFERRED)
-                && munis
-                    .iter()
-                    .any(|v| v.end > m.end && !v.w.contains(W::WARD_INFERRED))
-            {
-                continue;
-            }
-            self.towns_for(s, m, &mut all)
+        let eligible = || {
+            munis.iter().copied().filter(|m| {
+                // An explicit ward closes the city-only omission branch, including sibling wards.
+                !(m.w.contains(W::WARD_INFERRED)
+                    && munis
+                        .iter()
+                        .any(|v| v.end > m.end && !v.w.contains(W::WARD_INFERRED)))
+            })
+        };
+        for m in eligible() {
+            self.towns_for(s, m, |c| {
+                // Preserve the push-only path for unnamed towns.
+                if c.end == m.end {
+                    all.push(c);
+                    return;
+                }
+                if !all.iter().any(|b| b.key() == c.key()) {
+                    // Keep the best bounded window even when a later match ranks first.
+                    if all.fixed.is_full() {
+                        let score = |x: &TownCand| self.resolve(s, *x).as_ref().map(rank);
+                        if let Some(worst) = all.fixed.iter_mut().max_by_key(|x| score(x)) {
+                            if score(&c) < score(worst) {
+                                *worst = c
+                            }
+                        }
+                        all.overflow += 1;
+                    } else {
+                        all.push(c)
+                    }
+                }
+            });
         }
         if all.len() == 0 {
             for &m in munis.iter() {
@@ -432,7 +476,15 @@ impl View<'_> {
         );
         out.status = GeocodeStatus::Ambiguous(AmbiguousDetail {
             reason,
-            total_candidate_count: all.len().try_into().unwrap_or(u16::MAX),
+            total_candidate_count: if all.overflow == 0 {
+                all.fixed.len() as u16
+            } else {
+                count_distinct_towns(|visit| {
+                    for m in eligible() {
+                        self.towns_for(s, m, |c| visit(c.key()));
+                    }
+                })
+            },
             candidates: ranked(all.iter().filter_map(|&c| self.resolve(s, c))),
             raw_input: s.raw,
         })
@@ -664,5 +716,44 @@ impl View<'_> {
                 self.overflow,
             )
         })();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_distinct_towns;
+
+    #[test]
+    fn distinct_towns_ignore_order_and_repeated_evictions() {
+        for n in [3, 64, 65, 128, 129] {
+            let mut keys: Vec<_> = (0..n)
+                .map(|i| ((i % 2) as u16, Some((i / 4) as u32), i / 2 % 2))
+                .collect();
+            for _ in 0..3 {
+                assert_eq!(
+                    count_distinct_towns(|visit| {
+                        for &key in keys.iter().chain(keys.iter().rev()) {
+                            visit(key);
+                        }
+                    }),
+                    n as u16
+                );
+                keys.reverse();
+                keys.rotate_left(n / 3);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_towns_saturate_at_u16_max() {
+        let mut passes = 0;
+        let count = count_distinct_towns(|visit| {
+            passes += 1;
+            for i in 0..=u16::MAX {
+                visit((0, Some(u32::from(i)), 1));
+            }
+        });
+        assert_eq!(count, u16::MAX);
+        assert_eq!(passes, 1024);
     }
 }

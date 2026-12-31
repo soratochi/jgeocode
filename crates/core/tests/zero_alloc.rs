@@ -56,7 +56,7 @@ fn zero_alloc() {
             )
         }
     }
-    for n in [64, 65] {
+    for n in [3, 64, 65, 128, 129] {
         let mut body = String::new();
         for id in 1..=n {
             body += &row(131041, "新宿区", id, "本町")
@@ -70,9 +70,35 @@ fn zero_alloc() {
         assert!(
             matches!(r.status,GeocodeStatus::Resolved(a) if a.match_level==MatchLevel::Block&&a.machiaza_id.unwrap().0==n+1)
         );
+        COUNT.store(0, Relaxed);
+        let result = d.geocode("新宿区本町1");
+        assert_eq!(COUNT.load(Relaxed), 0);
         assert!(
-            matches!(d.geocode("新宿区本町1").status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count as u32==n&&a.reason==AmbiguityReason::MultipleTowns&&a.candidates.len()==16)
-        )
+            matches!(result.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count as u32==n&&a.reason==AmbiguityReason::MultipleTowns&&a.candidates.len()==(n as usize).min(16))
+        );
+        // Both the stem and the full spelling emit each town. Only the last
+        // town has block 1, so it must outrank even the first 64 entries.
+        let mut body = String::new();
+        for id in 1..=n {
+            let block = if id == n { 1 } else { 2 };
+            body += &format!(
+                "131041,東京都,,新宿区,,{id},本町一丁目,本町,1,,false,{block},0,,,350000000,1390000000,350001000,1390002000,,\n"
+            );
+        }
+        let bytes = fixture(&body).unwrap().bytes;
+        let d = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = d.geocode("新宿区本町1丁目1");
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Ambiguous(a) = result.status else {
+            panic!("expected multiple towns");
+        };
+        assert_eq!(a.reason, AmbiguityReason::MultipleTowns);
+        assert_eq!(u32::from(a.total_candidate_count), n);
+        assert_eq!(a.candidates.len(), (n as usize).min(16));
+        let best = &a.candidates.first().unwrap().resolved;
+        assert_eq!(best.match_level, MatchLevel::Block);
+        assert_eq!(best.machiaza_id.unwrap().0, n);
     }
     let data = jgeocode_builder::build("../../eval/fixtures/mini_dict")
         .unwrap()
