@@ -879,9 +879,14 @@ impl Lookup {
         })
     }
     fn read<T: Pod>(&self, col: usize, index: u32) -> Result<T> {
-        column::<T>(&self.geometry, col)?
-            .get(index as usize)
-            .copied()
+        let width = size_of::<T>();
+        let start = (index as usize)
+            .checked_mul(width)
+            .ok_or("geometry overflow")?;
+        column_bytes::<T>(&self.geometry, col)?
+            .get(start..)
+            .and_then(|b| b.get(..width))
+            .map(bytemuck::pod_read_unaligned)
             .ok_or_else(|| "geometry index out of range".into())
     }
     pub fn contains(&mut self, code: u32, lat: f64, lon: f64) -> Result<bool> {

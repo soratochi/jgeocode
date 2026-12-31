@@ -1,4 +1,28 @@
+mod compact;
 mod stream;
+fn rank(iter: impl Iterator<Item = bool>) -> Vec<u32> {
+    let mut v = vec![];
+    let mut n = 0;
+    for (i, b) in iter.enumerate() {
+        if i % 32 == 0 {
+            v.extend([n, 0]);
+        }
+        if b {
+            *v.last_mut().unwrap() |= 1 << (i % 32);
+            n += 1
+        }
+    }
+    v
+}
+/// Compact retains Lite's validation grid until all source audits finish.
+pub fn build_compact(
+    dir: &Path,
+    out: impl std::io::Write + std::io::Seek,
+    log: &mut dyn std::io::Write,
+) -> Result<Build> {
+    produce(dir, true, true, None, out, Some(log))
+}
+
 use stream::{Column, Section};
 mod multi;
 mod spatial;
@@ -341,7 +365,7 @@ pub fn build_profile(
     external: Option<&dyn SpatialValidator>,
 ) -> Result<Build> {
     let mut bytes = std::io::Cursor::new(Vec::new());
-    let mut result = produce(dir.as_ref(), lite, external, &mut bytes, None)?;
+    let mut result = produce(dir.as_ref(), lite, false, external, &mut bytes, None)?;
     result.bytes = bytes.into_inner();
     Ok(result)
 }
@@ -349,7 +373,7 @@ pub fn build_profile(
 /// Stream a dictionary into a new, empty seekable destination.
 /// The caller owns the destination and must discard it on failure.
 pub fn build_to(dir: &Path, lite: bool, out: impl std::io::Write + std::io::Seek) -> Result<Build> {
-    produce(dir, lite, None, out, None)
+    produce(dir, lite, false, None, out, None)
 }
 
 /// As build_to, but stream the quarantine JSONL instead of retaining it in memory.
@@ -359,11 +383,12 @@ pub fn build_with_log(
     out: impl std::io::Write + std::io::Seek,
     log: &mut dyn std::io::Write,
 ) -> Result<Build> {
-    produce(dir, lite, None, out, Some(log))
+    produce(dir, lite, false, None, out, Some(log))
 }
 fn produce<'a>(
     dir: &Path,
     lite: bool,
+    compact: bool,
     external: Option<&'a dyn SpatialValidator>,
     out: impl std::io::Write + std::io::Seek,
     log: Option<&'a mut dyn std::io::Write>,
@@ -436,6 +461,7 @@ fn produce<'a>(
     let mut mk = Keys::new();
     let mut mt = Forest::new();
     let mut tt = Forest::new();
+    let mut fc = Front::default();
     let (mut lg, mut pref, mut names, mut roots, mut empty, mut towns) =
         (vec![], vec![], vec![], vec![], vec![], vec![0u32]);
     let (mut parents, mut ids, mut tn, mut lat, mut lon, mut flags, mut blocks) =
@@ -731,7 +757,11 @@ fn produce<'a>(
             rd = Deltas::default();
             oc.append(&std::mem::take(&mut overflow))?;
             tree.pack(points)?;
-            roots.push(tt.insert(tk)?);
+            roots.push(if compact {
+                fc.insert(tk)?
+            } else {
+                tt.insert(tk)?
+            });
             empty.push(missing);
             towns.push(ids.len().try_into()?);
         }
@@ -768,13 +798,38 @@ fn produce<'a>(
         .as_object_mut()
         .unwrap()
         .extend(serde_json::to_value(&metrics)?.as_object().unwrap().clone());
-    let meta = json!({"profile":if lite{"Lite"}else{"Standard-Raw"},"source":source,"stats":stats});
+    if compact {
+        drop(spatial_sections);
+        spatial_sections = compact::convert(tmp, &lat, &lon, &flags, &lg, &mut spatial_stats)?;
+        source["profile"] = json!("compact");
+        source["boundary_tolerance_m"] = json!(10);
+        source["coastline_margin_m"] = json!(0);
+        source["coastal_margin_m"] = json!(0);
+        stats["compact"] = spatial_stats["compact"].clone();
+    }
+    let mut short_lat = vec![];
+    let mut short_lon = vec![];
+    let mut ranks = vec![];
+    if compact {
+        ranks = rank(flags.iter().map(|f| f & 14 != 0));
+        for (i, f) in flags.iter().enumerate() {
+            if f & 14 != 0 {
+                short_lat.push(lat[i]);
+                short_lon.push(lon[i]);
+            }
+        }
+    }
+    let meta = json!({"profile":if compact{"compact"}else if lite{"Lite"}else{"Standard-Raw"},"source":source,"stats":stats});
     use SectionKind::*;
     let small = vec![
         (Metadata, serde_json::to_vec(&meta)?),
         (StringPool, pool.v),
         (TrieMuni, mt.finish()?),
-        (TrieTown, tt.finish()?),
+        if compact {
+            (TrieTownFC, fc.finish()?)
+        } else {
+            (TrieTown, tt.finish()?)
+        },
         (ChomeTable, col(&chomes).1.to_vec()),
         (
             MuniTable,
@@ -790,15 +845,18 @@ fn produce<'a>(
         ),
         (
             TownSoA,
-            compound(&[
-                col(&parents),
-                col(&ids),
-                col(&tn),
-                col(&lat),
-                col(&lon),
-                col(&flags),
-                col(&blocks),
-            ])?,
+            compound(
+                &[
+                    col(&parents),
+                    col(&ids),
+                    col(&tn),
+                    col(if compact { &short_lat } else { &lat }),
+                    col(if compact { &short_lon } else { &lon }),
+                    col(&flags),
+                    col(&blocks),
+                    col(&ranks),
+                ][..if compact { 8 } else { 7 }],
+            )?,
         ),
     ];
     let mut sections = vec![];
@@ -822,7 +880,11 @@ fn produce<'a>(
     audit["abr_outside_by_muni"] = json!(outside_muni);
     let mut profile_flags = (ProfileFlags::HAS_BLOCK | ProfileFlags::HAS_RSDT).bits();
     if lite {
-        profile_flags = 0;
+        profile_flags = if compact {
+            ProfileFlags::COMPACT.bits()
+        } else {
+            0
+        };
     }
     if std::env::var_os("JGEOCODE_TIMINGS").is_some() {
         eprintln!("tables {:?}", started.elapsed());

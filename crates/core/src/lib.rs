@@ -6,6 +6,7 @@ mod spatial;
 mod types;
 use HeaderError::*;
 use SectionKind::*;
+pub use arrayvec::ArrayVec;
 pub use forward::MAX_AMBIGUOUS_CANDIDATES;
 pub use jgeocode_format::HeaderError;
 use jgeocode_format::*;
@@ -20,7 +21,7 @@ enum Storage<'a> {
 }
 struct Indexed<'a> {
     storage: Storage<'a>,
-    sections: [Option<SectionEntry>; TownLatIndex as usize + 1],
+    sections: [Option<SectionEntry>; TrieTownFC as usize + 1],
 }
 type Parsed<'a> = Result<View<'a>, HeaderError>;
 // Keep backing storage stable and drop the borrowed view first.
@@ -57,7 +58,7 @@ impl<'a> Dict<'a> {
     }
     fn prepare(storage: Storage<'a>, verified: bool) -> Result<Self, HeaderError> {
         let (header, dir) = inspect(storage.bytes(), verified)?;
-        let mut sections = [None; TownLatIndex as usize + 1];
+        let mut sections = [None; TrieTownFC as usize + 1];
         for entry in dir {
             if let Some(slot) = sections.get_mut(entry.section_id as usize) {
                 if slot.replace(*entry).is_some() {
@@ -78,7 +79,7 @@ impl<'a> Dict<'a> {
             let v = dict.view()?;
             v.spatial.as_ref().ok_or(Bounds)?.check_latitude(v)?;
         }
-        if verified {
+        if verified || header.format_major == 2 {
             dict.verify_columns()?;
             let view = dict.view()?;
             if header.profile_flags & ProfileFlags::HAS_REV.bits() == 0
@@ -105,18 +106,32 @@ impl<'a> Dict<'a> {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
     fn verify_columns(&self) -> Result<(), HeaderError> {
+        let compact = self.header.format_major == 2;
         for (k, widths) in [
             (TrieMuni, &[8, 8, 2][..]),
             (TrieTown, &[8, 8, 8]),
             (MuniTable, &[4, 1, 8, 4, 4, 4, 4]),
-            (TownSoA, &[2, 4, 8, 4, 4, 1, 4]),
+            (
+                TownSoA,
+                if compact {
+                    &[2, 4, 8, 4, 4, 1, 4, 4][..]
+                } else {
+                    &[2, 4, 8, 4, 4, 1, 4]
+                },
+            ),
             (BlockSoA, &[8, 2, 2, 1, 4]),
             (RsdtSoA, &[4, 2, 2, 1]),
-            (GridL1, &[4]),
-            (GridL2, &[4]),
-            (BoundaryGeom, &[8, 12, 8, 4]),
+            (GridL1, if compact { &[2, 4][..] } else { &[4] }),
+            (GridL2, if compact { &[2, 4][..] } else { &[4] }),
+            (
+                BoundaryGeom,
+                if compact { &[4, 1][..] } else { &[8, 12, 8, 4] },
+            ),
             (RevPoints, &[16, 24, 16]),
         ] {
+            if compact && k == TrieTown {
+                continue;
+            }
             if k as u16 >= BlockSoA as u16
                 && self
                     .cached
@@ -200,7 +215,16 @@ impl Indexed<'_> {
             spatial: spatial::Spatial::read(self)?,
             pool: get(StringPool)?,
             mt: Trie::read(get(TrieMuni)?)?,
-            tt: Trie::read(get(TrieTown)?)?,
+            tt: if let Some(fc) = self.optional(TrieTownFC)? {
+                TownIndex::Fc(compact::Front::read(fc, column::<u32>(muni, 0)?.len())?)
+            } else {
+                TownIndex::Da(Trie::read(get(TrieTown)?)?)
+            },
+            rank: if self.optional(TrieTownFC)?.is_some() {
+                Some(column(town, 7)?)
+            } else {
+                None
+            },
             chomes: bytemuck::try_cast_slice(get(ChomeTable)?).map_err(|_| Alignment)?,
             overflow: match self.optional(CoordOverflow)? {
                 Some(data) => bytemuck::try_cast_slice(data).map_err(|_| Alignment)?,
@@ -277,12 +301,45 @@ impl Storage<'_> {
         }
     }
 }
+enum TownIndex<'a> {
+    Da(Trie<'a, TownPosting>),
+    Fc(compact::Front<'a>),
+}
+impl TownIndex<'_> {
+    fn prefixes(&self, root: u32, s: &str, mut visit: impl FnMut(usize, &TownPosting)) {
+        if root == 0 {
+            return;
+        }
+        match self {
+            Self::Da(t) => t.prefixes(root, s, |l, _, items| {
+                for p in items {
+                    visit(l, p)
+                }
+            }),
+            // The complete immutable FC stream has already passed validation.
+            Self::Fc(t) => {
+                let _ = t.prefixes(root as usize - 1, s, visit);
+            }
+        }
+    }
+    fn validate(
+        &self,
+        roots: &[u32],
+        mut f: impl FnMut(usize, &TownPosting) -> Result<(), HeaderError>,
+    ) -> Result<(), HeaderError> {
+        match self {
+            Self::Da(t) => verify_trie(t, roots, |m, _, p| f(m, p)),
+            Self::Fc(t) => t.validate(roots, f),
+        }
+    }
+}
 struct View<'a> {
     lite: bool,
     spatial: Option<spatial::Spatial<'a>>,
     pool: &'a [u8],
     mt: Trie<'a, u16>,
-    tt: Trie<'a, TownPosting>,
+    tt: TownIndex<'a>,
+    rank: Option<&'a [u32]>,
     chomes: &'a [ChomeEntry],
     overflow: &'a [CoordE7],
     lg: &'a [u32],
@@ -426,7 +483,30 @@ impl<'a> View<'a> {
     fn name(&self, s: StrSpan) -> Option<&'a str> {
         std::str::from_utf8(span(self.pool, s.offset, s.len)?).ok()
     }
+    fn coord(&self, i: usize) -> Option<CoordE7> {
+        let j = match self.rank {
+            Some(r) => {
+                if self.flags.get(i)? & 14 == 0 {
+                    return Some(CoordE7 {
+                        lat_e7: 0,
+                        lon_e7: 0,
+                    });
+                }
+                compact::rank(r, i)?
+            }
+            None => i,
+        };
+        Some(CoordE7 {
+            lat_e7: *self.lat.get(j)?,
+            lon_e7: *self.lon.get(j)?,
+        })
+    }
     fn verify(&self) -> Result<(), HeaderError> {
+        let count = if let Some(r) = self.rank {
+            compact::check_rank(r, self.flags.len(), |i| self.flags[i] & 14 != 0)?
+        } else {
+            self.parents.len()
+        };
         if self.pref.len() != self.lg.len()
             || self.names.len() != self.lg.len()
             || self.roots.len() != self.lg.len()
@@ -435,8 +515,8 @@ impl<'a> View<'a> {
             || self.rev.len() != self.lg.len() + 1
             || self.ids.len() != self.parents.len()
             || self.tn.len() != self.parents.len()
-            || self.lat.len() != self.parents.len()
-            || self.lon.len() != self.parents.len()
+            || self.lat.len() != count
+            || self.lon.len() != count
             || self.flags.len() != self.parents.len()
             || self.blocks.len() != self.parents.len() + 1
             || self.by.len() != self.bk.len()
@@ -465,7 +545,7 @@ impl<'a> View<'a> {
         }
         let mut seen = vec![false; self.ids.len()];
         let mut chomes = vec![false; self.chomes.len()];
-        verify_trie(&self.tt, self.roots, |m, _, p| {
+        self.tt.validate(self.roots, |m, p| {
             let mut mark = |t: u32| -> Result<(), HeaderError> {
                 let i = t as usize;
                 if self.parents.get(i).copied().map(usize::from) != Some(m) || self.ids[i] == 0 {
@@ -517,11 +597,12 @@ impl<'a> View<'a> {
             {
                 return Err(InvalidIndex);
             }
+            let coord = self.coord(i).ok_or(Bounds)?;
             let town = match (self.flags[i] & 14) >> 1 {
-                0 if self.lat[i] == 0 && self.lon[i] == 0 => None,
+                0 if coord.lat_e7 == 0 && coord.lon_e7 == 0 => None,
                 1..=5 => Some(checked_point(CoordE7 {
-                    lat_e7: self.lat[i],
-                    lon_e7: self.lon[i],
+                    lat_e7: coord.lat_e7,
+                    lon_e7: coord.lon_e7,
                 })?),
                 _ => return Err(InvalidIndex),
             };

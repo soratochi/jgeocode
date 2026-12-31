@@ -77,10 +77,21 @@ fn rank(
         a.machiaza_id,
     )
 }
-fn ranked<'i>(items: impl Iterator<Item = AmbiguousCandidate<'i>>) -> Vec<AmbiguousCandidate<'i>> {
-    let mut v: Vec<_> = items.collect();
-    v.sort_by_key(rank);
-    v.truncate(MAX_AMBIGUOUS_CANDIDATES);
+fn ranked<'i>(
+    items: impl Iterator<Item = AmbiguousCandidate<'i>>,
+) -> ArrayVec<AmbiguousCandidate<'i>, MAX_AMBIGUOUS_CANDIDATES> {
+    // Stable top-k: insert after equal ranks, never prune by match depth.
+    let mut v = ArrayVec::new();
+    for item in items {
+        let key = rank(&item);
+        let pos = v.partition_point(|x| rank(x) <= key);
+        if pos < MAX_AMBIGUOUS_CANDIDATES {
+            if v.is_full() {
+                v.pop();
+            }
+            v.insert(pos, item)
+        }
+    }
     v
 }
 type Towns = Candidates<TownCand, 64>;
@@ -146,14 +157,24 @@ impl View<'_> {
                 }
             }
         }
+        // A zero-padded number after a standalone direction town belongs
+        // to the residual unless the input explicitly says 丁目.
+        let mut standalone = false;
+        if removed > 0 {
+            if let Some(direction) = text.get(..3) {
+                self.tt.prefixes(root, direction, |len, p| {
+                    standalone |= len == 3 && p.entry_flags & CHOME_STEM == 0;
+                });
+            }
+        }
         self.tt.prefixes(
             root,
             if removed > 0 { key.as_str() } else { text },
-            |len, _, posts| {
-                let len = len + removed;
+            |len, p| {
+                let len = if len > 3 { len + removed } else { len };
                 let at = start + len;
                 let rest = s.rest(at);
-                for p in posts {
+                {
                     let mut w = m.w;
                     if p.entry_flags & IS_ALIAS != 0 {
                         w |= W::ALIAS_MATCHED
@@ -190,10 +211,11 @@ impl View<'_> {
                                     w |= W::SUSPICIOUS_BOUNDARY
                                 }
                             } else {
-                                if !s.complete(end)
+                                if (standalone && len == 3)
+                                    || !s.complete(end)
                                     || !(s.rest(end).is_empty() || skip(s.rest(end), true) > 0)
                                 {
-                                    continue;
+                                    return;
                                 }
                                 w |= W::CHOME_IMPLICIT_PARSED
                             }
@@ -208,9 +230,19 @@ impl View<'_> {
     }
     fn towns_for(&self, s: &Scan, m: MuniCand, out: &mut Towns) {
         // First pass determines dominance without retaining discarded prefixes.
-        let boundary = |start| {
+        // Reuse the small common case for front-coded keys. Overflow and
+        // Kyoto street retries retain the original two-pass enumeration.
+        let mut cache = ArrayVec::<TownCand, 8>::new();
+        let mut replay = matches!(self.tt, TownIndex::Fc(_));
+        let mut boundary = |start| {
+            if start != m.end {
+                replay = false
+            }
             let (mut good, mut longest) = (false, 0);
             self.matches(s, m, start, |c| {
+                if replay && cache.try_push(c).is_err() {
+                    replay = false
+                }
                 if !c.w.contains(W::SUSPICIOUS_BOUNDARY) {
                     good = true;
                     if !c.w.contains(W::CHOME_IMPLICIT_PARSED) {
@@ -251,7 +283,7 @@ impl View<'_> {
             }
         }
         // Second pass collects only survivors. Never prune on numeric depth.
-        self.matches(s, m, start, |c| {
+        let collect = |c: TownCand| {
             if c.end < best.1 {
                 // A numeric town suffix can also be the start of a parcel
                 // number. A longer match splitting the digit run cannot
@@ -284,7 +316,12 @@ impl View<'_> {
                     out.push(c)
                 }
             }
-        });
+        };
+        if replay {
+            cache.into_iter().for_each(collect)
+        } else {
+            self.matches(s, m, start, collect)
+        }
     }
     fn search<'i>(&self, s: &Scan<'i>, out: &mut GeocodeResult<'i>) {
         let mut munis = Candidates::<MuniCand, 32>::new();
@@ -335,12 +372,12 @@ impl View<'_> {
                 W::PREF_INFERRED | W::GUN_OMITTED | W::WARD_INFERRED,
                 |w, m| w & m.w,
             );
-            out.status = GeocodeStatus::Ambiguous(Box::new(AmbiguousDetail {
+            out.status = GeocodeStatus::Ambiguous(AmbiguousDetail {
                 reason: AmbiguityReason::MultipleMunicipalities,
                 total_candidate_count: munis.len().try_into().unwrap_or(u16::MAX),
                 raw_input: s.raw,
                 candidates: ranked(munis.iter().filter_map(|m| self.resolve(s, m.alone()))),
-            }));
+            });
             return;
         }
         let mut all = Towns::new();
@@ -393,12 +430,12 @@ impl View<'_> {
             W::PREF_INFERRED | W::WARD_INFERRED | W::GUN_OMITTED | W::OAZA_OMITTED,
             |w, x| w & x.w,
         );
-        out.status = GeocodeStatus::Ambiguous(Box::new(AmbiguousDetail {
+        out.status = GeocodeStatus::Ambiguous(AmbiguousDetail {
             reason,
             total_candidate_count: all.len().try_into().unwrap_or(u16::MAX),
             candidates: ranked(all.iter().filter_map(|&c| self.resolve(s, c))),
             raw_input: s.raw,
-        }))
+        })
     }
     fn resolve<'i>(&self, s: &Scan<'i>, c: TownCand) -> Option<AmbiguousCandidate<'i>> {
         let m = c.muni.m as usize;
@@ -436,8 +473,8 @@ impl View<'_> {
             a.coord_source = source(f);
             if a.coord_source != CoordSource::None {
                 a.coord = Some(CoordE7 {
-                    lat_e7: *self.lat.get(t)?,
-                    lon_e7: *self.lon.get(t)?,
+                    lat_e7: self.coord(t)?.lat_e7,
+                    lon_e7: self.coord(t)?.lon_e7,
                 })
             }
             a.address_system = if f & 1 == 1 {

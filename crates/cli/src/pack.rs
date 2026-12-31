@@ -17,6 +17,7 @@ use std::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
+mod v2;
 const CHUNK: usize = 4 << 20;
 const MAGIC: &[u8; 6] = b"JGPK\x01\0";
 
@@ -223,16 +224,33 @@ impl Transfer<'_> {
         Ok(n)
     }
 }
+const MAX_RAW_V1: u64 = 16 << 30;
+fn staging(out: &Path) -> Result<(Pending, File)> {
+    let mut tmp = out.as_os_str().to_owned();
+    tmp.push(format!(".{}.part", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
+    let handle = opts.create_new(true).read(true).write(true).open(&tmp)?;
+    Ok((Pending(tmp), handle))
+}
+pub enum Mode {
+    Pack(Option<i32>),
+    Unpack,
+}
 pub fn run(
     path: &Path,
     out: &Path,
-    level: Option<i32>,
+    mode: Mode,
     threads: usize,
     verify: bool,
     as_json: bool,
 ) -> Result<()> {
     let start = Instant::now();
-    let packing = level.is_some();
+    let packing = matches!(mode, Mode::Pack(_));
     let (input, output) = if packing {
         ("jagc", "jagcp")
     } else {
@@ -243,6 +261,16 @@ pub fn run(
     }
     let mut src = File::open(path)?;
     let src_len = src.metadata()?.len();
+    let sig = read::<6>(&mut src)?;
+    seek(&mut src, 0)?;
+    let v2 = sig[4..] == [2, 0];
+    let level = match mode {
+        Mode::Pack(l) => Some(l.unwrap_or(if v2 { 19 } else { 9 })),
+        Mode::Unpack => None,
+    };
+    if v2 {
+        return v2::run(src, out, level, threads, verify, as_json);
+    }
     let mut pkg = [0; 64];
     let raw_len = if packing {
         src_len
@@ -251,7 +279,11 @@ pub fn run(
         require(
             &pkg[..6] == MAGIC && crc32fast::hash(&pkg[..60]) == u32::from_le_bytes(num(&pkg, 60)),
         )?;
-        u64::from_le_bytes(num(&pkg, 8))
+        let size = u64::from_le_bytes(num(&pkg, 8));
+        if size > MAX_RAW_V1 {
+            return Err("JGPK v1 exceeds 16 GiB".into());
+        }
+        size
     };
     let head = read::<64>(&mut src)?;
     let count = u16::from_le_bytes(num(&head, 12)) as usize;
@@ -274,15 +306,7 @@ pub fn run(
     if !packing {
         require(pkg == header(&raw, &pkg[16..48]))?
     }
-    let tmp = out.with_extension(format!("{output}.{}.part", std::process::id()));
-    let mut opts = fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
-    let handle = opts.create_new(true).read(true).write(true).open(&tmp)?;
-    let pending = Pending(tmp);
-    let mut dst = handle;
+    let (pending, mut dst) = staging(out)?;
     if packing {
         dst.write_all(&pkg)?
     }

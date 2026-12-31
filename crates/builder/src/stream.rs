@@ -134,7 +134,7 @@ pub fn emit(
         return Err("section size mismatch".into());
     }
     h.magic = MAGIC;
-    h.format_major = 1;
+    h.format_major = raw_version(h.profile_flags);
     h.total_file_size = pos;
     h.content_xxh3_64 = hash.digest();
     h.header_crc32 = crc32fast::hash(&bytemuck::bytes_of(&h)[..60]);
