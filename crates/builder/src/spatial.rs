@@ -77,8 +77,22 @@ impl SpatialValidator for Land {
 fn polygon(v: &Value) -> Result<Polygon> {
     let mut lines = vec![];
     for ring in v.as_array().ok_or("rings")? {
+        let raw = ring.as_array().ok_or("ring")?;
+        if raw.len() < 4 {
+            return Err("short ring".into());
+        }
+        // Compare numeric positions before E7 rounding can hide an open ring.
+        let first = raw.first().and_then(Value::as_array).ok_or("longitude")?;
+        let last = raw.last().and_then(Value::as_array).ok_or("longitude")?;
+        if first
+            .iter()
+            .map(Value::as_f64)
+            .ne(last.iter().map(Value::as_f64))
+        {
+            return Err("unclosed ring".into());
+        }
         let mut pts = vec![];
-        for p in ring.as_array().ok_or("ring")? {
+        for p in raw {
             let x = p.get(0).and_then(Value::as_f64).ok_or("longitude")?;
             let y = p.get(1).and_then(Value::as_f64).ok_or("latitude")?;
             if !(122.0..=154.).contains(&x) || !(20.0..=46.).contains(&y) {
@@ -90,7 +104,8 @@ fn polygon(v: &Value) -> Result<Polygon> {
             });
         }
         pts.dedup();
-        if pts.len() < 3 {
+        // The closing point repeats the first vertex.
+        if !matches!(pts.as_slice(), [a, b, rest @ ..] if rest.iter().any(|p| p != a && p != b)) {
             return Err("short ring".into());
         }
         lines.push(LineString::new(pts))
@@ -100,6 +115,29 @@ fn polygon(v: &Value) -> Result<Polygon> {
         Polygon::new(lines.next().ok_or("empty polygon")?, lines.collect())
             .orient(Direction::Default),
     )
+}
+#[test]
+fn ring_validation_before_and_after_e7_rounding() {
+    let a = json!([139, 35]);
+    let b = json!([140, 35]);
+    let c = json!([139, 36]);
+    let near = json!([139.00000001, 35]);
+    for ring in [
+        json!([a, b, c]),
+        json!([a, b, a]),
+        json!([a, b, near, a]),
+        json!([a, b, a, b, a]),
+    ] {
+        assert_eq!(
+            polygon(&json!([ring])).unwrap_err().to_string(),
+            "short ring"
+        );
+    }
+    assert_eq!(
+        polygon(&json!([[a, b, c, near]])).unwrap_err().to_string(),
+        "unclosed ring"
+    );
+    assert!(polygon(&json!([[a, b, c, [139.0, 35.0]]])).is_ok());
 }
 fn project(p: &Shape, k: f64) -> Shape {
     p.map_coords(|c| Coord {

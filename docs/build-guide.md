@@ -122,7 +122,7 @@ ogr2ogr -f GeoJSON -t_srs EPSG:4326 -select N03_007 source-data/boundary.geojson
 ```
 
 - 各 Feature の `properties.lg_code` が優先され、キーがなければ `N03_007` を使います。5 桁の先頭ゼロを守るため文字列を推奨します。null、空文字、`undetermined`、末尾が 000 の 5 桁はコード 0 扱いです。
-- `geometry.type` は Polygon または MultiPolygon。座標は **[経度, 緯度]** で、経度 122～154、緯度 20～46 の範囲内の数値を使います。CLI は CRS を変換しません。空の形状を除き、外環・穴とも先頭と末尾を同じ点にします。E7 丸め後の連続重複を除いて 3 点未満のリングは拒否されます。未閉合を常にエラーにする検査には頼れません。
+- `geometry.type` は Polygon または MultiPolygon。座標は **[経度, 緯度]** で、経度 122～154、緯度 20～46 の範囲内の数値を使います。CLI は CRS を変換しません。空の形状を除き、外環・穴とも閉合点を含めて 4 点以上とし、E7 丸め前の先頭と末尾を同じ位置にします。丸め後も異なる頂点が 3 点以上必要です。未閉合や点数不足の場合、`build` は自動補正せず、警告ではなくエラー（終了コード 1）で終了し、辞書を生成しません。
 - 1 県のときは対応する県の境界を使うか、全国境界と `mask_outside_municipalities: true` を組み合わせます。複数ファイルを文字列連結せず、全国版も 1 つの FeatureCollection にまとめます。境界は `files` に含めません。
 
 ## Step 4　出典と検証用の source.json
@@ -407,7 +407,7 @@ lg_code,pref,county,city,ward,machiaza_id,town,stem,chome,aliases,jukyo,block,br
 |`SHA-256 mismatch "mt_city.csv"`|取得した版を確認し、改行や BOM を含む配置後のバイト列と照合。原因不明のままハッシュを差し替えない|
 |`lite requires boundary.geojson`|compact でもこの表示。入力直下に境界を置く|
 |`missing lg_code` / `unsupported geometry`|自治体コードのプロパティと Polygon / MultiPolygon を確認|
-|`empty polygon` / `short ring` / `polygon outside Japan grid`|空の外環、重複点、経緯度の順序、座標系を確認|
+|`empty polygon` / `short ring` / `unclosed ring` / `polygon outside Japan grid`|外環・穴の点数と先頭・末尾の一致、経緯度の順序、座標系を確認|
 |`unknown option --threads`|build の並列度は `RAYON_NUM_THREADS` で設定|
 |`invalid --threads (1..8)` / `invalid --level (3, 9, 19)`|pack・unpack の並列数と pack の圧縮レベルを確認|
 |`出力には .jagc ファイルを指定してください`|小文字の拡張子と出力先の親ディレクトリを確認|

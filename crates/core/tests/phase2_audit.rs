@@ -311,6 +311,7 @@ fn channel_sweep() {
             let x = 139.745 + i as f64 * 0.015 / 1500.;
             pts.push(json!([x, y + if i % 2 == 0 { 0. } else { 0.00005 }]));
         }
+        pts.push(pts.first().unwrap().clone());
         json!({"type":"Feature","properties":{"lg_code":if north{131016}else{131041}},"geometry":{"type":"Polygon","coordinates":[pts]}})
     };
     let b = f.run(vec![side(true), side(false)], 25);
