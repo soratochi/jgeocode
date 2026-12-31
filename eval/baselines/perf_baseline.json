@@ -34,14 +34,14 @@
     "population": "https://www.stat.go.jp/data/jinsui/2024np/pdf/2024tables.pdf",
     "sample": "80k residential and 15k parcel each split evenly between uniform and population weights, plus 5k regional probes",
     "reverse": "1100 jittered town positions per prefecture, sampling with replacement where needed. Radii tested in sequence.",
-    "conditions": "Sequential local release CLI after builds, no CPU isolation. Quality gates overlapped the first build.",
+    "conditions": "The v0.2.0 comparison combines two series. Top-level phase (4b) and sources.coastal_margin_m (25 m) apply to lite, residential (Standard without parcels) and full (Standard with parcels). These runs used the local release CLI sequentially after builds without CPU isolation. Quality gates overlapped the first build. For compact (5b), see profiles.compact.measurement. Its 10 m simplified boundary uses profiles.compact.coastline_margin_m (0 m).",
     "missing_sources": "HTTP 404 is unavailable, not zero records.",
     "sample_unique_inputs": 99983,
     "parcel_policy": "Digit-boundary alternatives kept ambiguous. The same fixed sample had 3 wrong assignments and 4365 ambiguous results before the query fix.",
     "coverage": "ABR includes all available ZIPs; 404s are not zero-record municipalities. The stress sample excludes parcel branches and nonnumeric parcels.",
     "street_input": "Synthetic street prefix attached to real Kyoto town names",
-    "pack": "4 MiB independent frames; 8 workers, 4 for repeated packages. Transfer includes SHA-256, excludes optional dictionary verification. MB = 10^6 B. Phase 4a sizes refer to different raw builds.",
-    "memory": "Windows process peak working set. Build sampled every 2 s, other processes every 0.25 s, final counters after exit."
+    "pack": "Phase 4b uses Raw v1 and JGPK v1 with independent 4 MiB frames, 8 workers and 4 for repeated packages. Phase 4a sizes refer to different raw builds. Compact uses Raw v2 and JGPK v2 with independent per-section frames, 4 workers for pack_s and unpack_s and 8 for pack_8_threads_s. All profiles include SHA-256 in unpack_s and exclude optional dictionary verification. MB = 10^6 B.",
+    "memory": "Windows process peak working set with final counters after exit. Top-level memory_sampling_seconds (2 s) applies to Phase 4b builds only. Other Phase 4b processes and compact builds and transfers were sampled every 0.25 s."
   },
   "profiles": {
     "compact": {
