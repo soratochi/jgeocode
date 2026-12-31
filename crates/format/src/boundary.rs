@@ -131,7 +131,11 @@ pub fn encode(out: &mut Vec<u8>, c: &Cell, exact: bool, org: Point) -> R<()> {
             emit(out, r.len() as u32);
             let mut last = (0i32, 0i32);
             for &(x, y) in r {
-                if !exact && (x == 0 || x == S || y == 0 || y == S) {
+                if !exact
+                    && (0..=S).contains(&x)
+                    && (0..=S).contains(&y)
+                    && (x == 0 || x == S || y == 0 || y == S)
+                {
                     let (tag, d) = match (x, y) {
                         (0, 0) => (0, 0),
                         (0, S) => (1, 0),

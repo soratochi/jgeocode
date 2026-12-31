@@ -183,3 +183,52 @@ fn put_var(b: &mut Vec<u8>, mut n: usize) {
     }
     b.push(n as u8)
 }
+
+#[test]
+fn y132_cross_bucket_multibyte_shared_lead_byte() {
+    let keys = || {
+        let mut keys = Keys::new();
+        let mut add = |s: String, id| {
+            keys.add(
+                s,
+                0,
+                TownPosting {
+                    target_id: id,
+                    entry_flags: 0,
+                    chome_count: 0,
+                },
+            )
+        };
+        add("一".into(), 0);
+        for i in 1..31 {
+            add(format!("一{i:02}"), i);
+        }
+        add("北".into(), 31);
+        add("北町".into(), 32);
+        for i in 33..64 {
+            add(format!("北町{i:02}"), i);
+        }
+        add("南".into(), 64);
+        keys
+    };
+    let mut forest = Forest::new();
+    let root = forest.insert(keys()).unwrap();
+    let bytes = forest.finish().unwrap();
+    let da = Trie::<TownPosting>::read(&bytes).unwrap();
+    let mut front = Front::default();
+    front.insert(keys()).unwrap();
+    let data = front.finish().unwrap();
+    let fc = jgeocode_format::compact::Front::read(&data, 1).unwrap();
+    let item = |n, p: &TownPosting| (n, p.target_id, p.entry_flags, p.chome_count);
+    for (q, expected) in [
+        ("南1", vec![(3, 64, 0, 0)]),
+        ("北町1", vec![(3, 31, 0, 0), (6, 32, 0, 0)]),
+    ] {
+        let mut a = vec![];
+        let mut b = vec![];
+        da.prefixes(root, q, |n, _, ps| a.extend(ps.iter().map(|p| item(n, p))));
+        fc.prefixes(0, q, |n, p| b.push(item(n, p))).unwrap();
+        assert_eq!(a, expected);
+        assert_eq!(a, b);
+    }
+}

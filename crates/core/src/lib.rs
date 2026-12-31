@@ -6,6 +6,7 @@ mod spatial;
 mod types;
 use HeaderError::*;
 use SectionKind::*;
+pub use arrayvec::ArrayVec;
 pub use forward::MAX_AMBIGUOUS_CANDIDATES;
 pub use jgeocode_format::HeaderError;
 use jgeocode_format::*;

@@ -6,7 +6,7 @@ use super::*;
 use jgeocode_format::{
     SectionKind,
     SectionKind::*,
-    column,
+    column_bytes,
     compact::{emit, var, word},
 };
 mod arcs;
@@ -15,6 +15,22 @@ const MAX: usize = 192 << 20;
 const FRAME: usize = 96 << 20;
 const BAD: &str = "invalid JGPK v2";
 type B = Vec<u8>;
+// Section transforms can also receive byte-aligned scratch buffers.
+fn typed<T: bytemuck::Pod>(b: &[u8]) -> Result<std::borrow::Cow<'_, [T]>> {
+    if let Ok(v) = bytemuck::try_cast_slice(b) {
+        return Ok(std::borrow::Cow::Borrowed(v));
+    }
+    let width = size_of::<T>();
+    require(width != 0 && b.len() % width == 0)?;
+    Ok(std::borrow::Cow::Owned(
+        b.chunks_exact(width)
+            .map(bytemuck::pod_read_unaligned)
+            .collect(),
+    ))
+}
+fn column<T: bytemuck::Pod>(b: &[u8], i: usize) -> Result<std::borrow::Cow<'_, [T]>> {
+    typed(column_bytes::<T>(b, i)?)
+}
 fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (h, t) = b.split_at_checked(n).ok_or(BAD)?;
     *b = t;
@@ -230,7 +246,14 @@ pub(super) fn run(
     };
     let len = if packing { input.len() } else { word(&h, 8)? };
     require((64..=MAX).contains(&len))?;
-    let mut raw = vec![0; len];
+    // Some 32-bit ABIs only require four-byte alignment for u64.
+    let mut storage = vec![0u64; len.div_ceil(8) + 1];
+    let bytes = bytemuck::cast_slice_mut::<_, u8>(&mut storage);
+    let start_offset = bytes.as_ptr().align_offset(8);
+    let raw = bytes
+        .get_mut(start_offset..)
+        .and_then(|b| b.get_mut(..len))
+        .ok_or(BAD)?;
     if packing {
         raw.copy_from_slice(&input)
     } else {
@@ -238,7 +261,7 @@ pub(super) fn run(
         require((64..=len).contains(&plen))?;
         raw[..plen].copy_from_slice(take(&mut cur, plen)?)
     }
-    let (head, d) = inspect_prefix(&raw, len as u64, true)?;
+    let (head, d) = inspect_prefix(raw, len as u64, true)?;
     require(head.format_major == 2 && d.len() <= 32)?;
     let has = |k: SectionKind| d.iter().any(|e| e.section_id == k as u16);
     require(
@@ -262,11 +285,11 @@ pub(super) fn run(
     }
     gaps.extend(&raw[end..]);
     if packing {
-        jgeocode_core::Dict::open_verified(&raw)?;
+        jgeocode_core::Dict::open_verified(raw)?;
         h[..8].copy_from_slice(b"JGPK\x02\0\0\0");
         h[8..12].copy_from_slice(&(len as u32).to_le_bytes());
         h[12..16].copy_from_slice(&(dir.len() as u32).to_le_bytes());
-        h[16..48].copy_from_slice(&Sha256::digest(&raw));
+        h[16..48].copy_from_slice(&Sha256::digest(&*raw));
         h[48..52].copy_from_slice(&(plen as u32).to_le_bytes());
         h[52..60].copy_from_slice(&head.content_xxh3_64.to_le_bytes());
     } else {
@@ -295,7 +318,7 @@ pub(super) fn run(
         for e in &dir {
             let b = transform(
                 &Raw {
-                    data: &raw,
+                    data: raw,
                     dir: &dir,
                 },
                 e,
@@ -370,7 +393,7 @@ pub(super) fn run(
         let o = 64 + i * 20;
         let v = transform(
             &Raw {
-                data: &raw,
+                data: raw,
                 dir: &dir,
             },
             e,
@@ -382,7 +405,7 @@ pub(super) fn run(
         )?;
         raw[range(e)].copy_from_slice(&v)
     }
-    let sha = Sha256::digest(&raw);
+    let sha = Sha256::digest(&*raw);
     require(sha[..] == h[16..48])?;
     let size = if packing {
         h.len() + gaps.len() + frames.iter().map(Vec::len).sum::<usize>()
@@ -390,10 +413,7 @@ pub(super) fn run(
         input.len()
     };
     require(size <= MAX)?;
-    let tmp = out.with_extension(format!("{}.part", std::process::id()));
-    let file = File::options().create_new(true).write(true).open(&tmp)?;
-    let pending = Pending(tmp);
-    let mut dst = file;
+    let (pending, mut dst) = staging(out)?;
     if packing {
         dst.write_all(&h)?;
         dst.write_all(&gaps)?;
@@ -401,13 +421,13 @@ pub(super) fn run(
             dst.write_all(&f)?
         }
     } else {
-        dst.write_all(&raw)?
+        dst.write_all(raw)?
     }
     dst.flush()?;
     drop(dst);
     let transfer = start.elapsed().as_secs_f64();
     if verify {
-        jgeocode_core::Dict::open_verified(&raw)?;
+        jgeocode_core::Dict::open_verified(raw)?;
     }
     fs::rename(&pending.0, out)?;
     let elapsed = start.elapsed().as_secs_f64();
@@ -420,4 +440,15 @@ pub(super) fn run(
         println!("JGPK v2 Raw {len} B, package {size} B, {elapsed:.3} s, SHA-256 {sha:x}")
     }
     Ok(())
+}
+
+#[test]
+fn unaligned_transform_columns() {
+    let mut storage = [0u64; 10];
+    let b = &mut bytemuck::cast_slice_mut::<_, u8>(&mut storage)[1..70];
+    b[..4].copy_from_slice(&64u32.to_le_bytes());
+    b[32..36].copy_from_slice(&1u32.to_le_bytes());
+    b[64..68].copy_from_slice(&123u32.to_le_bytes());
+    assert_eq!(&*column::<u32>(b, 0).unwrap(), &[123]);
+    assert!(typed::<u32>(&b[64..]).is_err());
 }

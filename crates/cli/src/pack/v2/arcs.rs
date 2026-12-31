@@ -362,7 +362,7 @@ pub(super) fn convert(raw: &Raw, b: &[u8], size: usize, pack: bool) -> Result<B>
     let mut d = vec![];
     let mut n = 0;
     for (i, o) in origins.into_iter().enumerate() {
-        let row = boundary::cell(offsets, data, i)?;
+        let row = boundary::cell(&offsets, &data, i)?;
         require(row.len() <= 4 << 20)?;
         let mut c = vec![];
         boundary::scan(row, o, 65535, None, Some(&mut c))?;

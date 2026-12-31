@@ -4,7 +4,7 @@ use bitflags::bitflags;
 pub struct GeocodeResult<'inp> {
     pub status: GeocodeStatus<'inp>,
     pub warnings: WarningFlags,
-    /// 正規化後の元入力バイト長（監査用）
+    /// 元入力（正規化前）の UTF-8 バイト長（監査用）
     pub input_byte_len: u32,
 }
 #[derive(Debug, Clone)]

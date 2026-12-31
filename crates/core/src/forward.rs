@@ -157,11 +157,21 @@ impl View<'_> {
                 }
             }
         }
+        // A zero-padded number after a standalone direction town belongs
+        // to the residual unless the input explicitly says 丁目.
+        let mut standalone = false;
+        if removed > 0 {
+            if let Some(direction) = text.get(..3) {
+                self.tt.prefixes(root, direction, |len, p| {
+                    standalone |= len == 3 && p.entry_flags & CHOME_STEM == 0;
+                });
+            }
+        }
         self.tt.prefixes(
             root,
             if removed > 0 { key.as_str() } else { text },
             |len, p| {
-                let len = len + removed;
+                let len = if len > 3 { len + removed } else { len };
                 let at = start + len;
                 let rest = s.rest(at);
                 {
@@ -201,7 +211,8 @@ impl View<'_> {
                                     w |= W::SUSPICIOUS_BOUNDARY
                                 }
                             } else {
-                                if !s.complete(end)
+                                if (standalone && len == 3)
+                                    || !s.complete(end)
                                     || !(s.rest(end).is_empty() || skip(s.rest(end), true) > 0)
                                 {
                                     return;

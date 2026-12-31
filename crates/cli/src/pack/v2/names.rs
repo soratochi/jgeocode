@@ -45,8 +45,8 @@ fn residual(b: &mut B, k: &[u8], prev: &[u8]) {
 pub(super) fn convert(raw: &Raw, b: &[u8], size: usize, pack: bool) -> Result<B> {
     let names = Names {
         pool: raw.section(StringPool)?,
-        spans: column(raw.section(TownSoA)?, 2)?,
-        ch: bytemuck::try_cast_slice(raw.section(ChomeTable)?).map_err(|_| BAD)?,
+        spans: &column(raw.section(TownSoA)?, 2)?,
+        ch: &typed(raw.section(ChomeTable)?)?,
     };
     let mut last = 0u32;
     if pack {

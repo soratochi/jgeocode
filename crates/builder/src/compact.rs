@@ -66,7 +66,9 @@ fn loc(c: &Cell, q: P, margin: bool) -> i32 {
     -1
 }
 fn edge(a: P) -> bool {
-    a.0 == 0 || a.1 == 0 || a.0 == S || a.1 == S
+    (0..=S).contains(&a.0)
+        && (0..=S).contains(&a.1)
+        && (a.0 == 0 || a.1 == 0 || a.0 == S || a.1 == S)
 }
 fn vw(c: &mut Cell, limit: i64, shared: bool) {
     let mut pts = vec![];
@@ -167,7 +169,7 @@ fn var(b: &mut Vec<u8>, mut n: usize) {
     }
     b.push(n as u8)
 }
-fn put(b: &mut Vec<u8>, c: &Cell, scale: i32, org: P) {
+fn put(b: &mut Vec<u8>, c: &Cell, scale: i32, org: P) -> Result<()> {
     var(b, c.len() * 2 + usize::from(scale == 1));
     for (m, _, rs) in c {
         var(b, *m as usize);
@@ -190,7 +192,7 @@ fn put(b: &mut Vec<u8>, c: &Cell, scale: i32, org: P) {
                             (7, x)
                         };
                         b.push(side);
-                        b.extend((d as u16).to_le_bytes())
+                        b.extend(u16::try_from(d)?.to_le_bytes())
                     }
                     continue;
                 }
@@ -208,6 +210,7 @@ fn put(b: &mut Vec<u8>, c: &Cell, scale: i32, org: P) {
             }
         }
     }
+    Ok(())
 }
 fn bad(c: &Cell) -> bool {
     let mut e = vec![];
@@ -486,6 +489,9 @@ pub(super) fn convert(
                     if d == e {
                         d -= scale
                     }
+                    if a <= 0 || b >= S || d <= 0 || e >= S {
+                        exact = true;
+                    }
                     *r = vec![(a, d), (b, d), (b, e), (a, e)];
                     if area(old) < 0 {
                         r.reverse()
@@ -523,7 +529,7 @@ pub(super) fn convert(
                 lost += 1
             }
         }
-        put(&mut out, &c, if exact { 1 } else { scale }, org);
+        put(&mut out, &c, if exact { 1 } else { scale }, org)?;
         offsets.push(out.len().try_into()?);
     }
     stats["compact"] = json!({"degenerate_retained":retained,"precision_fallback_cells":fallbacks,"source_conflict_cells":suspect,"inserted_vertices":inserted,"small_fragment_samples":sample[9],"small_fragment_losses":lost});
@@ -588,7 +594,7 @@ mod tests {
         }
         let small = vec![(0, false, vec![vec![(0, 123), (2, 123), (0, 124)]])];
         let mut data = vec![];
-        put(&mut data, &small, 1, (0, 0));
+        put(&mut data, &small, 1, (0, 0)).unwrap();
         let mut decoded = vec![];
         jgeocode_format::boundary::scan(&data, (0, 0), 1, None, Some(&mut decoded)).unwrap();
         assert_eq!(decoded[0].1, small[0].2)

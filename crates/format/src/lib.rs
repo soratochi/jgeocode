@@ -238,7 +238,10 @@ pub fn inspect_prefix(
     if h.total_file_size != file_size {
         return Err(Bounds);
     }
-    if h.format_major != raw_version(h.profile_flags) {
+    if h.format_major != raw_version(h.profile_flags)
+        || ProfileFlags::from_bits(h.profile_flags)
+            .is_none_or(|f| f.contains(ProfileFlags::CHUNKED))
+    {
         return Err(Unsupported);
     }
     let end = 64 + usize::from(h.section_count) * 32;
@@ -247,6 +250,30 @@ pub fn inspect_prefix(
     }
     let dir: &[SectionEntry] =
         bytemuck::try_cast_slice(data.get(64..end).ok_or(Bounds)?).map_err(|_| Alignment)?;
+    if h.format_major == 2 {
+        use SectionKind::*;
+        let required = [
+            Metadata,
+            StringPool,
+            TrieMuni,
+            TrieTownFC,
+            ChomeTable,
+            MuniTable,
+            TownSoA,
+            GridL1,
+            GridL2,
+            BoundaryGeom,
+            TownLatIndex,
+        ];
+        if dir.len() != required.len()
+            || !required.iter().all(|k| {
+                dir.iter()
+                    .any(|e| e.section_id == *k as u16 && e.codec == 0)
+            })
+        {
+            return Err(Unsupported);
+        }
+    }
     let mut last = end as u64;
     for (i, e) in dir.iter().enumerate() {
         if e.align_pow2 > 12
@@ -271,8 +298,11 @@ pub fn inspect_prefix(
 }
 
 pub fn column<T: Pod>(data: &[u8], i: usize) -> Result<&[T], HeaderError> {
-    let h: &SubHeader =
-        bytemuck::try_from_bytes(data.get(..64).ok_or(Bounds)?).map_err(|_| Alignment)?;
+    bytemuck::try_cast_slice(column_bytes::<T>(data, i)?).map_err(|_| Alignment)
+}
+/// Checked byte range for owned decoders without an alignment guarantee.
+pub fn column_bytes<T: Pod>(data: &[u8], i: usize) -> Result<&[u8], HeaderError> {
+    let h: SubHeader = bytemuck::pod_read_unaligned(data.get(..64).ok_or(Bounds)?);
     let start = *h.offsets.get(i).ok_or(Bounds)? as usize;
     let n = *h.counts.get(i).ok_or(Bounds)? as usize;
     if start < 64 || start % 64 != 0 {
@@ -281,7 +311,7 @@ pub fn column<T: Pod>(data: &[u8], i: usize) -> Result<&[T], HeaderError> {
     let end = start
         .checked_add(n.checked_mul(size_of::<T>()).ok_or(Bounds)?)
         .ok_or(Bounds)?;
-    bytemuck::try_cast_slice(data.get(start..end).ok_or(Bounds)?).map_err(|_| Alignment)
+    data.get(start..end).ok_or(Bounds)
 }
 
 #[derive(Clone, Copy)]

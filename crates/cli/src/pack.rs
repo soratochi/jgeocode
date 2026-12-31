@@ -224,6 +224,19 @@ impl Transfer<'_> {
         Ok(n)
     }
 }
+const MAX_RAW_V1: u64 = 16 << 30;
+fn staging(out: &Path) -> Result<(Pending, File)> {
+    let mut tmp = out.as_os_str().to_owned();
+    tmp.push(format!(".{}.part", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
+    let handle = opts.create_new(true).read(true).write(true).open(&tmp)?;
+    Ok((Pending(tmp), handle))
+}
 pub enum Mode {
     Pack(Option<i32>),
     Unpack,
@@ -266,7 +279,11 @@ pub fn run(
         require(
             &pkg[..6] == MAGIC && crc32fast::hash(&pkg[..60]) == u32::from_le_bytes(num(&pkg, 60)),
         )?;
-        u64::from_le_bytes(num(&pkg, 8))
+        let size = u64::from_le_bytes(num(&pkg, 8));
+        if size > MAX_RAW_V1 {
+            return Err("JGPK v1 exceeds 16 GiB".into());
+        }
+        size
     };
     let head = read::<64>(&mut src)?;
     let count = u16::from_le_bytes(num(&head, 12)) as usize;
@@ -289,15 +306,7 @@ pub fn run(
     if !packing {
         require(pkg == header(&raw, &pkg[16..48]))?
     }
-    let tmp = out.with_extension(format!("{output}.{}.part", std::process::id()));
-    let mut opts = fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
-    let handle = opts.create_new(true).read(true).write(true).open(&tmp)?;
-    let pending = Pending(tmp);
-    let mut dst = handle;
+    let (pending, mut dst) = staging(out)?;
     if packing {
         dst.write_all(&pkg)?
     }
