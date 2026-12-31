@@ -3,6 +3,35 @@
 変更履歴は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に沿って記録します。
 公開日が確定するまでは日付を付けていません。
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- 第4の辞書構成として、町字まで検索できる `--profile compact` を追加した。Raw v2 の識別には `ProfileFlags::COMPACT` と `HAS_REV` を併用する。簡略化と海岸マージン省略はこの構成に含まれ、`attribution` で `boundary_tolerance_m: 10` と `coastline_margin_m: 0` を確認できる。
+- 共有境界に 175,906 頂点を挿入してから Visvalingam–Whyatt 法で 10 m 相当に簡略化し、退化した 2,602 リングを保持した（案 α）。内点を原則 1e-5 度に量子化し、セル端は E7 のまま保持した。3,597 セルは元の精度に戻した。25 m の海岸マージンは付けない。
+- 自治体別の町字索引 `TrieTownFC` は 32 キー単位の前方圧縮（Y1-32）をゼロコピーで読み取る。新しい外部依存はなく、i686 に対応する。従来の Double-Array と全 1,083,310 キーで比較し、全前方一致の位置・候補・順序の差は 0 件だった。
+- `TownSoA` の座標列から欠損値を省き、`GridL1` と `GridL2` の混合セル番号を累積件数とビットマスクから復元する。逆引きは自治体内の緯度順索引 `TownLatIndex` を使う。
+- `pack` と `unpack` が完全可逆の JGPK v2 に対応した。自治体間の共有アーク ID、`StringPool` の表示名を参照する町字キー、列分離・差分・バイト転置で圧縮する。復元時に依存順と CRC を検査し、過大な展開を防ぐためサイズと件数を制限する。出力確定前に元の Raw の SHA-256 と照合する。
+- 既存の Lite・Standard 住居版・Standard フル版は Raw v1 / JGPK v1 のまま利用できる。旧 CLI が作成した 3 構成のパッケージを復元し、元辞書とバイト単位で一致することを確認した。
+
+### Changed / Breaking Changes (Rust Library API)
+
+- `jgeocode-core` の `GeocodeStatus::Ambiguous` は `Box<AmbiguousDetail<'inp>>` から `AmbiguousDetail<'inp>` の直接保持に変わった。構築時は `Ambiguous(Box::new(detail))` を `Ambiguous(detail)` に変更する。参照でパターンマッチした値は直接使えるため、Box 用の `as_ref()` は不要になる。
+- `AmbiguousDetail::candidates` は `Vec<AmbiguousCandidate<'inp>>` から `ArrayVec<AmbiguousCandidate<'inp>, MAX_AMBIGUOUS_CANDIDATES>` に変わった。上限は 16 件。読み取りは `.iter()` または `.as_slice()` を使う。手動で構築する場合は `Default::default()` で初期化し、順位順に `try_push` で格納する。総数は引き続き `total_candidate_count` で取得する。
+- 曖昧な検索結果を返す場合もホットパスのヒープ確保は 0 回。結果型のスタック使用量は増えた。v0.1.0 の候補数・順位・CLI の検索結果 JSON 契約は維持した。
+
+### Verified Nationwide Baseline (`compact`, 47 Prefectures)
+
+- 全国 47 都道府県・1,898 自治体・725,718 町字で Raw 77.374 MB。6 / 7 スレッドの SHA-256 は一致し、ピーク RAM は順に 1.614 / 1.603 GB だった。
+- 配布サイズは L3 18.310 MB、L9 17.303 MB、L19 15.904 MB。L19 は Lite の 115.537 MB から約 86.2% 削減した。L19 の展開は 1.00 秒、`--verify` 込みで 1.10 秒。全レベルの最大ピーク RAM は圧縮 849 MB、展開 221 MB（十進 MB 単位で切り上げ）。各レベルで 4 / 8 スレッドの出力が一致し、復元後の SHA-256 も元辞書と一致した。
+- 正引き 100,000 件で誤一致 0 件（解決 95,605、曖昧 4,395、未解決 0）。逆引きの全走査との比較 155,100 件で不一致 0 件。10 m α 基準との境界比較 79,228 点（全国 51,700、境界ストレス 27,505、海上 23）で差異 0 件。海上の誤吸着も 0 件だった。
+- CLI `bench` の P99 は未整列 / 整列の順に正引き 8.2 / 6.1 µs、逆引き 2.4 / 2.0 µs。全条件で 15 µs 未満だった。
+
+### Known Limitations / Notes
+
+- 簡略化前の極小片上の 3,000 点中 143 点が陸地判定から外れた。元データに微小差のあるセル `36949` と `261515` は保持した。いずれもビルド監査で確認できる。海岸付近で従来の境界判定が必要なら Lite または Standard、地番検索には地番を収録した Standard フル版を選ぶ。住居表示実施区域の地番検索（L-04）は引き続き未対応。
+- 配布対象はソースコードと Linux x86_64 / Windows x86_64 の CLI バイナリ。辞書・原典は同梱しない。macOS はソースからビルドする。ARM64 バイナリはランナー供給回復後に追加予定。
+
 ## [0.1.0]
 
 ### Added

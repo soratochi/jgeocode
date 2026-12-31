@@ -1,8 +1,8 @@
 # jgeocode
 
-日本の住所と座標をオフラインで相互検索する Rust ライブラリと CLI です。住所は一致した階層と未消費の原文を返し、複数の候補があれば曖昧な結果として返します。逆引きは自治体境界と海岸マージンを先に判定します。Raw 辞書は mmap で直接参照でき、検索ホットパスでヒープを確保しません。
+日本の住所と座標をオフラインで相互検索する Rust ライブラリと CLI です。住所は一致した階層と未消費の原文を返し、複数の候補があれば曖昧な結果として返します。逆引きは自治体境界を先に判定し、辞書に海岸マージンがある場合はそれも考慮します。Raw 辞書は mmap で直接参照でき、検索ホットパスでヒープを確保しません。
 
-**v0.1.0** はソースコードと Linux x86_64・Windows x86_64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
+**v0.2.0** はソースコードと Linux x86_64・Windows x86_64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
 
 [変更履歴](CHANGELOG.md) · [全国計測値](eval/baselines/perf_baseline.json) · [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE)
 
@@ -32,28 +32,30 @@ jgeocode unpack demo.jagcp restored.jagc --verify
 
 ## 全国辞書の選び方
 
-v0.1.0 の `--profile` は `lite` と `standard`（既定）です。v0.2 開発版では、町字までの検索用に `compact` を選べます。Standard の住居版とフル版は入力マニフェストで地番を含めるかどうかで作り分けます。
+`--profile` で `compact`、`lite`、`standard`（既定）を選びます。Standard の住居版とフル版は入力マニフェストで地番を含めるかどうかで作り分けます。
 
 |用途|構成|Raw MB|L19 MB|正引き P99 µs|逆引き P99 µs|
 |---|---|---:|---:|---:|---:|
-|配布容量を優先（v0.2 開発版）|Compact|77.374|15.904|8.2 / 6.1|2.4 / 2.0|
+|配布容量を優先・町字まで|Compact|77.374|15.904|8.2 / 6.1|2.4 / 2.0|
 |町字までの検索|Lite|283.4|115.5|3.1 / 2.0|1.8 / 1.1|
 |街区・住居番号まで|Standard 住居版|970.9|353.2|4.2 / 2.7|5.1 / 3.8|
 |住居表示に加え地番も収録|Standard フル版|6,260.2|1,438.9|4.8 / 3.3|6.5 / 4.5|
 
 全国 47 都道府県、1,898 自治体の実測。MB は十進、L19 は配布用圧縮レベル 19、P99 は未整列 / 整列。正引き 100,000 件、逆引き 51,700 点。実行環境や原典の更新によって値は変わります。住居表示実施区域の地番検索には対応しません（L-04）。フル版の地番原典にも取得時点で 59 本の HTTP 404 がありました。
 
-### Compact（v0.2 開発版）
+### Compact
 
-配布サイズを抑える第4の構成です。全国 47 都道府県で Raw 77.374 MB、JGPK v2 のレベル 19 で 15.904 MB です。使うにはこのブランチの CLI をソースからビルドしてください。行政界を含む入力が必要です。合成例は次のとおりです。
+配布サイズを抑える第4の構成です。全国 47 都道府県で Raw 77.374 MB、JGPK v2 のレベル 19 で 15.904 MB です。行政界を含む入力が必要です。合成例は次のとおりです。
 
 ```sh
 jgeocode build --profile compact eval/fixtures/reverse_dict compact.jagc
 jgeocode verify compact.jagc
-jgeocode attribution compact.jagc
+jgeocode attribution --verify compact.jagc
 jgeocode pack compact.jagc compact.jagcp --threads 4 --json
 jgeocode unpack compact.jagcp restored.jagc --verify --json
 ```
+
+`verify` の成功時には `compact boundary_tolerance_m=10 coastline_margin_m=0` が表示されます。`attribution` の JSON には `"profile": "compact"`、`"boundary_tolerance_m": 10`、`"coastline_margin_m": 0` が含まれます。
 
 Lite と同じく町字まで検索し、町字の緯度順索引を使います。境界は自治体間で頂点を同期し、10 m 相当の面積しきい値で簡略化します。これは最大位置誤差の保証ではありません。セル端は E7 を保持し、内部は原則 1e-5 度に量子化します。退化したリングは矩形または元精度で保持します。25 m の海岸マージンが必要な場合は Lite または Standard を選んでください。Compact では海上側の点や極小の島の判定が変わることがあります。極小片上の内部点 3,000 件のうち 143 件が簡略化前の陸地判定を失いました。
 
@@ -156,7 +158,7 @@ jgeocode — オフライン日本住所検索
 
 `jgeocode-core` は既定で `mmap` と `reverse` を有効にする。`--no-default-features` では呼び出し側が用意したバイト列から正引きできる。
 
-開発版では `GeocodeStatus::Ambiguous` が `AmbiguousDetail` を直接保持し、`candidates` は最大 16 件の `ArrayVec` です。旧版の `Box` や `Vec` を明示して構築する Rust コードでは型の変更が必要です。総候補数、順位と CLI JSON の形式は従来どおりです。ヒープを使わない分、結果型のスタック使用量は増えます。
+v0.1.0 から移行する場合は、[Rust API の変更と移行方法](CHANGELOG.md#changed--breaking-changes-rust-library-api)を確認してください。v0.2.0 では `GeocodeStatus::Ambiguous` が `AmbiguousDetail` を直接保持し、`candidates` は最大 16 件の `ArrayVec` です。旧版の `Box` や `Vec` を明示して構築する Rust コードでは型の変更が必要です。総候補数、順位と CLI JSON の形式は従来どおりです。ヒープを使わない分、結果型のスタック使用量は増えます。
 
 Compact の Raw v2 は `TrieTownFC`（19）に自治体別の 32 キー単位の前方圧縮列を格納します。段階 A 正規化と原文位置の対応は従来と共通です。全前方一致の列挙はバケットをまたぎます。町字の欠損座標を省略し、混合セルの番号はビットマスクと累積件数から復元します。Raw v2 は `open` でもキーや境界の構造を検査します。v0.1.0 リーダーでは開けません。
 
@@ -206,6 +208,7 @@ Lite の Raw v1 任意セクション `TownLatIndex`（18）は自治体別の u
 
 |辞書|L9 MB|L19 MB|L19 展開 MB/s|
 |---|---:|---:|---:|
+|Compact|17.30|15.90|77.2|
 |Lite|146.79|115.54|500.4|
 |Standard 住居|410.27|353.20|458.9|
 |Standard フル|1624.17|1438.94|429.6|
@@ -222,7 +225,7 @@ ISJ 補完ではまず市域外を隔離する。次に同一町字の市域内 
 
 ## CLI アーカイブの確認
 
-[リリースワークフロー](.github/workflows/release.yml) は v0.1.0 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）と Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
+[リリースワークフロー](.github/workflows/release.yml) は v0.2.0 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）と Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
 
 macOS（Apple Silicon / Intel）やその他の環境では Rust 1.85.1 以上と C コンパイラを用意し、ソースのルートで `cargo build --release -p jgeocode-cli` を実行してください。
 
