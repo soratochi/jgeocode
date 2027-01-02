@@ -18,6 +18,59 @@ fn cli(args: &[&str], ok: bool) -> String {
     String::from_utf8(msg).unwrap()
 }
 #[test]
+fn build_publishes_dictionary_only_with_audit() {
+    let dir = std::env::temp_dir().join(format!("jgeocode-publish-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join("demo.jagc");
+    let audit = dir.join("build_audit.json");
+    let path = out.to_str().unwrap();
+    let build = |ok| {
+        cli(
+            &[
+                "build",
+                "--profile",
+                "compact",
+                "../../eval/fixtures/reverse_dict",
+                path,
+            ],
+            ok,
+        );
+    };
+    fs::create_dir(&audit).unwrap();
+    build(false);
+    assert!(!out.exists());
+    assert!(audit.is_dir());
+    fs::remove_dir(&audit).unwrap();
+
+    // An invalid dictionary destination must not leave a new audit behind.
+    fs::create_dir(&out).unwrap();
+    build(false);
+    assert!(!audit.exists());
+    fs::remove_dir(&out).unwrap();
+    build(true);
+    let bytes = fs::read(&out).unwrap();
+    let record = fs::read(&audit).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(json["smoke"]["verified"], true);
+    assert_eq!(json["total_bytes"], bytes.len());
+    let count = fs::read_dir(&dir).unwrap().count();
+
+    let backup = dir.join(".jgeocode-build-backup");
+    fs::create_dir(&backup).unwrap();
+    cli(&["build", "../../eval/fixtures/mini_dict", path], false);
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    assert_eq!(fs::read(&audit).unwrap(), record);
+    fs::remove_dir(backup).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), count);
+
+    cli(&["build", "../../eval/fixtures/mini_dict", path], true);
+    cli(&["verify", path], true);
+    assert_ne!(fs::read(&out).unwrap(), bytes);
+    assert_ne!(fs::read(&audit).unwrap(), record);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn help() {
     for cmd in ["", "forward", "build", "verify", "attribution", "reverse"] {
         for flag in ["--help", "help", "-h", "--version", "-V"] {
