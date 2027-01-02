@@ -3,6 +3,7 @@ mod pack;
 mod transform;
 use jgeocode_core::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "jgeocode — オフライン日本住所検索
@@ -82,14 +83,67 @@ impl Drop for Pending {
         let _ = fs::remove_file(&self.0);
     }
 }
+const AUDIT: &str = "build_audit.json";
+const QUARANTINE: &str = "quarantine_coords.jsonl";
+const UNVERIFIED_LOG: &str =
+    "監査記録と隔離ログの対応を確認できません。別の出力ディレクトリを指定してください";
+
+fn file_sha256(path: &Path) -> Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err("expected a regular file".into());
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn quarantine_owner(out: &Path, dict: &Path, log: &Path) -> Result<Value> {
+    let name = out
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid output name")?;
+    Ok(json!({
+        "filename_sha256": format!("{:x}", Sha256::digest(name.as_bytes())),
+        "dictionary_sha256": file_sha256(dict)?,
+        "log_sha256": file_sha256(log)?,
+    }))
+}
+
+// Called under the publication lock, before moving either previous log.
+fn check_quarantine(out: &Path) -> Result<()> {
+    let log = out.with_file_name(QUARANTINE);
+    let audit = out.with_file_name(AUDIT);
+    let exists = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let old: Value = if exists(&audit)? {
+        serde_json::from_reader(std::io::BufReader::new(fs::File::open(audit)?))?
+    } else {
+        Value::Null
+    };
+    let owner = old.get("quarantine_owner");
+    if !exists(&log)? && owner.is_none() && old["source"].get("files").is_none() {
+        return Ok(());
+    }
+    let recorded = owner.ok_or("missing quarantine owner")?;
+    if *recorded != quarantine_owner(out, out, &log)? {
+        return Err("quarantine owner mismatch".into());
+    }
+    Ok(())
+}
+
 // The dictionary rename is the commit point. Reserve a sibling directory
 // exclusively so concurrent publishers cannot overwrite recovery files.
-fn publish_build(staged: &Path, out: &Path, logs: &[(&Path, &str)]) -> Result<()> {
+fn publish_build(staged: &Path, out: &Path, audit: &Path, log: Option<&Path>) -> Result<()> {
     let backup = out.with_file_name(".jgeocode-build-backup");
     fs::create_dir(&backup)?;
-    let mut undo = Vec::with_capacity(logs.len());
-    let publish = (|| -> std::io::Result<()> {
-        for &(src, name) in logs {
+    let mut undo = Vec::with_capacity(2);
+    let publish = (|| -> Result<()> {
+        check_quarantine(out).map_err(|_| UNVERIFIED_LOG)?;
+        for (src, name) in [(Some(audit), AUDIT), (log, QUARANTINE)] {
             let dest = out.with_file_name(name);
             let old = match fs::symlink_metadata(&dest) {
                 Ok(meta) if meta.is_file() => {
@@ -97,17 +151,19 @@ fn publish_build(staged: &Path, out: &Path, logs: &[(&Path, &str)]) -> Result<()
                     fs::rename(&dest, &saved)?;
                     Some(saved)
                 }
-                Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+                Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
-            let installed = fs::rename(src, &dest);
-            if old.is_some() || installed.is_ok() {
+            // A single-input build retires the old log only on commit.
+            let installed = src.map(|path| fs::rename(path, &dest)).transpose();
+            if old.is_some() || matches!(installed, Ok(Some(()))) {
                 undo.push((dest, old));
             }
             installed?;
         }
-        fs::rename(staged, out)
+        fs::rename(staged, out)?;
+        Ok(())
     })();
     let mut failed = false;
     for (dest, old) in undo.into_iter().rev() {
@@ -137,20 +193,22 @@ fn failed_dictionary_rename_restores_both_logs() {
     fs::write(&out, "original").unwrap();
     let audit = dir.join("audit.part");
     let log = dir.join("log.part");
-    let logs = [
-        (audit.as_path(), "build_audit.json"),
-        (log.as_path(), "quarantine_coords.jsonl"),
-    ];
-    for (src, name) in logs {
-        fs::write(src, "new").unwrap();
-        fs::write(dir.join(name), name).unwrap();
-    }
-    // Fail only the final rename, after both new logs have been installed.
-    assert!(publish_build(&dir.join("missing.part"), &out, &logs).is_err());
-    assert_eq!(fs::read(&out).unwrap(), b"original");
-    for (src, name) in logs {
-        assert!(!src.exists());
-        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), name);
+    let old_log = dir.join(QUARANTINE);
+    fs::write(&old_log, "previous").unwrap();
+    let owner = quarantine_owner(&out, &out, &old_log).unwrap();
+    let record = json!({"quarantine_owner":owner}).to_string();
+    fs::write(dir.join(AUDIT), &record).unwrap();
+    for new_log in [Some(log.as_path()), None] {
+        fs::write(&audit, "new").unwrap();
+        if let Some(path) = new_log {
+            fs::write(path, "new").unwrap();
+        }
+        // Fail only the final rename, after installing or retiring the log.
+        assert!(publish_build(&dir.join("missing.part"), &out, &audit, new_log).is_err());
+        assert!(!audit.exists() && !log.exists());
+        assert_eq!(fs::read(&out).unwrap(), b"original");
+        assert_eq!(fs::read(&old_log).unwrap(), b"previous");
+        assert_eq!(fs::read_to_string(dir.join(AUDIT)).unwrap(), record);
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     fs::remove_dir_all(dir).unwrap();
@@ -195,6 +253,10 @@ fn build_checked(
     file.sync_all()?;
     drop(file);
     result.audit["smoke"] = json!({"verified":true});
+    let split = result.audit["source"].get("files").is_some();
+    if split {
+        result.audit["quarantine_owner"] = quarantine_owner(out, &pending.0, &staged_log.0)?;
+    }
     let audit_path = out.with_extension(format!("audit.{}.part", std::process::id()));
     let handle = fs::File::create_new(&audit_path)?;
     let staged_audit = Pending(audit_path);
@@ -202,11 +264,12 @@ fn build_checked(
     audit.write_all(&serde_json::to_vec_pretty(&result.audit)?)?;
     audit.sync_all()?;
     drop(audit);
-    let mut logs = vec![(staged_audit.0.as_path(), "build_audit.json")];
-    if result.audit["source"].get("files").is_some() {
-        logs.push((staged_log.0.as_path(), "quarantine_coords.jsonl"));
-    }
-    publish_build(&pending.0, out, &logs)?;
+    publish_build(
+        &pending.0,
+        out,
+        &staged_audit.0,
+        split.then_some(staged_log.0.as_path()),
+    )?;
     Ok(result)
 }
 fn run() -> Result<()> {

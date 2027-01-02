@@ -18,6 +18,88 @@ fn cli(args: &[&str], ok: bool) -> String {
     String::from_utf8(msg).unwrap()
 }
 #[test]
+fn quarantine_follows_the_verified_dictionary() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("jgeocode-owner-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dict = dir.join("demo.jagc");
+    let audit = dir.join("build_audit.json");
+    let log = dir.join("quarantine_coords.jsonl");
+    let single = "../../eval/fixtures/mini_dict";
+    let split = "../../eval/fixtures/abr_isj_sample";
+    let path = dict.to_str().unwrap();
+    let read = || {
+        let bytes = fs::read(&dict).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&audit).unwrap()).unwrap();
+        let lines = fs::read(&log).unwrap();
+        let owner = &record["quarantine_owner"];
+        let sha = |data: &[u8]| format!("{:x}", Sha256::digest(data));
+        assert_eq!(owner["filename_sha256"], sha(b"demo.jagc"));
+        assert_eq!(owner["dictionary_sha256"], sha(&bytes));
+        assert_eq!(owner["log_sha256"], sha(&lines));
+        assert!(!lines.is_empty());
+        record
+    };
+    cli(&["build", split, path], true);
+    let first = read();
+    // Simulate a prior split build with no quarantined coordinates.
+    let mut previous = first.clone();
+    previous["quarantine_owner"]["log_sha256"] = format!("{:x}", Sha256::digest([])).into();
+    fs::write(&log, []).unwrap();
+    fs::write(&audit, previous.to_string()).unwrap();
+    cli(&["build", split, path], true);
+    assert_eq!(first["quarantine_owner"], read()["quarantine_owner"]);
+    cli(&["build", single, path], true);
+    cli(&["verify", path], true);
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(audit).unwrap()).unwrap();
+    assert!(record.get("quarantine_owner").is_none());
+    assert!(!log.exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unverified_quarantine_blocks_both_input_modes_without_changes() {
+    let dir = std::env::temp_dir().join(format!("jgeocode-mismatch-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dict = dir.join("demo.jagc");
+    let other = dir.join("other.jagc");
+    let audit = dir.join("build_audit.json");
+    let log = dir.join("quarantine_coords.jsonl");
+    let split = "../../eval/fixtures/abr_isj_sample";
+    cli(&["build", split, dict.to_str().unwrap()], true);
+    // Even a byte-identical dictionary under a different name must not claim the log.
+    fs::copy(&dict, &other).unwrap();
+    let snapshot = || [&dict, &other, &audit, &log].map(|p| fs::read(p).ok());
+    let reject = |out: &std::path::Path| {
+        let before = snapshot();
+        for src in [split, "../../eval/fixtures/mini_dict"] {
+            let msg = cli(&["build", src, out.to_str().unwrap()], false);
+            assert!(msg.contains("別の出力ディレクトリ"));
+            assert_eq!(snapshot(), before);
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                before.iter().flatten().count()
+            );
+        }
+    };
+    reject(&other);
+    for file in [&dict, &log, &audit] {
+        let original = fs::read(file).unwrap();
+        fs::remove_file(file).unwrap();
+        reject(&dict);
+        fs::write(file, "changed").unwrap();
+        reject(&dict);
+        fs::write(file, original).unwrap();
+    }
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&audit).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("quarantine_owner");
+    fs::write(&audit, legacy.to_string()).unwrap();
+    reject(&dict);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn build_publishes_dictionary_only_with_audit() {
     let dir = std::env::temp_dir().join(format!("jgeocode-publish-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
