@@ -325,7 +325,24 @@ fn policies() {
     bytes.extend(fs::read(base.join("source.json")).unwrap());
     fs::write(dir.join("source.json"), bytes).unwrap();
     cli(&["build", source, path], true);
-    for literal in ["--help", "-h", "--version", "-V", "help"] {
+    for arg in ["--=", "--=ignored"] {
+        assert!(cli(&["verify", arg, path], false).contains(&format!("unknown option {arg}")));
+    }
+    let packed = dir.join("mini.jagcp");
+    cli(
+        &["pack", "--level=19", path, packed.to_str().unwrap()],
+        true,
+    );
+    fs::remove_file(packed).unwrap();
+    for literal in [
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "help",
+        "--=",
+        "--=ignored",
+    ] {
         let output = cli(&["forward", "--json", path, "--", literal], true);
         let result: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(result["status"], "Unresolved");

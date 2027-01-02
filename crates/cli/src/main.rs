@@ -379,7 +379,7 @@ fn run() -> Result<()> {
             {
                 verify = true
             }
-            (_, "--") => {
+            (_, "--") if inline.is_none() => {
                 rest.extend(args);
                 break;
             }
