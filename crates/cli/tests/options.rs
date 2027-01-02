@@ -108,7 +108,7 @@ fn help() {
     assert!(cli(&["forward", "--help", "--", "-V"], true).contains("forward [--verify]"));
 }
 #[test]
-fn polygon_and_multipolygon_require_closed_rings() {
+fn polygon_and_multipolygon_validate_rings_and_holes() {
     use serde_json::{Value, json};
     let dir = std::env::temp_dir().join(format!("jgeocode-rings-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -135,6 +135,19 @@ fn polygon_and_multipolygon_require_closed_rings() {
                 assert!(!out.exists());
             } else {
                 cli(&["verify", path], true);
+                for (lat, lon, status) in [
+                    ("35.702", "139.702", "SeaOrOutside"),
+                    ("35.6895", "139.6917", "Resolved"),
+                ] {
+                    let result = cli(
+                        &["reverse", "--no-coastal-margin", "--json", path, lat, lon],
+                        true,
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&result).unwrap()["status"],
+                        status
+                    );
+                }
                 fs::remove_file(&out).unwrap();
             }
         }
@@ -150,12 +163,53 @@ fn polygon_and_multipolygon_require_closed_rings() {
                 json!([[139, 35], [139.1, 35], [139.2, 35], [139, 35]]),
                 "zero-area exterior ring",
             ),
+            (
+                json!([[139, 35], [139, 35.1], [139, 35.2], [139, 35]]),
+                "zero-area exterior ring",
+            ),
+            (
+                json!([[139, 35], [139.001, 35.002], [139.003, 35.006], [139, 35]]),
+                "zero-area exterior ring",
+            ),
         ] {
             let mut bad = shape.clone();
             if bad["type"] == "MultiPolygon" {
                 bad["coordinates"][1][0] = ring;
             } else {
                 bad["coordinates"][0] = ring;
+            }
+            check(&bad, Some(error));
+        }
+        for (hole, error) in [
+            (
+                json!([
+                    [139.79, 35.79],
+                    [139.79, 35.81],
+                    [139.81, 35.81],
+                    [139.81, 35.79],
+                    [139.79, 35.79]
+                ]),
+                "hole outside exterior ring",
+            ),
+            (
+                json!([
+                    [139.69, 35.69],
+                    [139.75, 35.69],
+                    [139.69, 35.70],
+                    [139.69, 35.69]
+                ]),
+                "hole outside exterior ring",
+            ),
+            (
+                polygon["coordinates"][0].clone(),
+                "hole shares exterior edge",
+            ),
+        ] {
+            let mut bad = shape.clone();
+            if bad["type"] == "MultiPolygon" {
+                bad["coordinates"][0][1] = hole;
+            } else {
+                bad["coordinates"][1] = hole;
             }
             check(&bad, Some(error));
         }
