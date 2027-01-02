@@ -103,7 +103,7 @@ target/release/jgeocode bench --json sample.jagc
 target/release/jgeocode bench --verify sample.jagc addresses.txt
 ```
 
-ビルド中は OS の一時ディレクトリに自治体別の中間ファイルを作る。ID 結合用の表は自治体ごとに破棄する。CLI は列データを一時退避し、辞書と隔離ログをストリーミング出力する。同じ出力先の `build_audit.json` と分割 CSV 用の `quarantine_coords.jsonl` は毎回上書きする。`stats.abr_missing` は補完前の欠損数、`missing_coords` は補完後の欠損数。`isj_collisions` は衝突によりスキップした ISJ 行数、`expansion_over_limit` は展開が16キーを超えた町字数。監査のために数え、検索候補を切り捨てない。
+ビルド中は OS の一時ディレクトリに自治体別の中間ファイルを作る。ID 結合用の表は自治体ごとに破棄する。CLI は列データを一時退避し、辞書と隔離ログをストリーミング出力する。分割 CSV 用の `quarantine_coords.jsonl` は `build_audit.json` で旧辞書との対応を確認してから更新し、単一入力への切り替え時には取り除く。旧版の隔離ログがある場合は別の出力ディレクトリを使う。`stats.abr_missing` は補完前の欠損数、`missing_coords` は補完後の欠損数。`isj_collisions` は衝突によりスキップした ISJ 行数、`expansion_over_limit` は展開が16キーを超えた町字数。監査のために数え、検索候補を切り捨てない。
 
 `bench` は UTF-8 の1行1住所を入力順と文字列ソート順で比較する。ファイル省略時は合成4住所を使う。各順序で1,000件ウォームアップし、全行を繰り返して最低10,000件を計測する。スループットと、時計読取を含む単発の P50・P95・P99（ns）は別々に計測する。辞書や入力の読込、ソート時間は含めない。既定は整形 JSON、`--json` は1行 JSON。
 
