@@ -2,7 +2,7 @@
 
 ## はじめに
 
-対象は jgeocode v0.2.0。まず合成データで **1 自治体・2 町字** の辞書を作り、圧縮、復元、正引き、逆引きまで確認します。次に同じ構成で 1 都道府県を試し、全国へ広げます。原典ごとに利用条件と出典表示の要件が異なるため、リリースには辞書も原典も同梱しません。
+対象は jgeocode v0.2.1。まず合成データで **1 自治体・2 町字** の辞書を作り、圧縮、復元、正引き、逆引きまで確認します。次に同じ構成で 1 都道府県を試し、全国へ広げます。原典ごとに利用条件と出典表示の要件が異なるため、リリースには辞書も原典も同梱しません。
 
 町字までの検索には **compact** がおすすめです。地番原典は不要で、全国でもビルド時のピークは約 1.6 GB、圧縮後は約 15.9 MB です。境界を 10 m 設定で簡略化・量子化し、海岸線の 25 m マージンを省きます。沿岸の判定には注意してください。検索には展開済みの `.jagc` を使います。
 
@@ -17,26 +17,26 @@
 
 ## Step 1　CLI の準備
 
-[GitHub Releases](https://github.com/soratochi/jgeocode/releases/tag/v0.2.0) から OS に合うアーカイブと `SHA256SUMS.txt` を取得します。以下のうち使う環境の行を実行し、同名の行のハッシュと一致してから展開します。
+[GitHub Releases](https://github.com/soratochi/jgeocode/releases/tag/v0.2.1) から OS に合うアーカイブと `SHA256SUMS.txt` を取得します。以下のうち使う環境の行を実行し、同名の行のハッシュと一致してから展開します。
 
 ```sh
 # Linux x86_64
-sha256sum jgeocode-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum jgeocode-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 # macOS で同じアーカイブを検算する場合
-shasum -a 256 jgeocode-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+shasum -a 256 jgeocode-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
-Get-FileHash -Algorithm SHA256 jgeocode-v0.2.0-x86_64-pc-windows-msvc.zip
+Get-FileHash -Algorithm SHA256 jgeocode-v0.2.1-x86_64-pc-windows-msvc.zip
 ```
 
-v0.2.0 の配布バイナリは Linux・Windows の x86_64 用です。macOS などでは Rust 1.85.1 以上と C コンパイラを用意し、v0.2.0 のソースのルートで次を実行します。
+v0.2.1 の配布バイナリは Linux・Windows の x86_64 用です。macOS などでは Rust 1.85.1 以上と C コンパイラを用意し、v0.2.1 のソースのルートで次を実行します。
 
 ```sh
 cargo build --release -p jgeocode-cli --locked
 ```
 
-以降の `jgeocode` を展開した実行ファイルまたは `target/release/jgeocode`（Windows は `jgeocode.exe`）のパスに読み替えます。`jgeocode --version` の出力は `jgeocode 0.2.0` です。合成例には Python 3.11 以上の標準ライブラリ、実データには ZIP 等の展開ツールと必要に応じて GDAL を使います。全国版は 64 bit 環境で作業してください。
+以降の `jgeocode` を展開した実行ファイルまたは `target/release/jgeocode`（Windows は `jgeocode.exe`）のパスに読み替えます。`jgeocode --version` の出力は `jgeocode 0.2.1` です。合成例には Python 3.11 以上の標準ライブラリ、実データには ZIP 等の展開ツールと必要に応じて GDAL を使います。全国版は 64 bit 環境で作業してください。
 
 ## Step 2　公式原典の入手と規約確認
 
@@ -48,7 +48,7 @@ cargo build --release -p jgeocode-cli --locked
 |国土交通省 [位置参照情報（ISJ）](https://nlftp.mlit.go.jp/isj/data.html)|大字・町丁目レベル。街区を扱うなら街区レベルも取得|欠損座標の補完用で任意。[利用約款](https://nlftp.mlit.go.jp/isj/agreement.html)と使用レベルを確認|
 |国土交通省 [行政区域（N03）](https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N03-2026.html)|対象地域を覆う行政区域ポリゴン|compact の必須境界。[利用規約](https://nlftp.mlit.go.jp/ksj/other/agreement.html)と当該版の許諾・出典・加工表示を確認|
 
-[デジタル庁の変更案内](https://www.digital.go.jp/policies/base_registry_address/csv-format-change)では 2027 年 1 月に町字 CSV の変更を予定しています。新しい配布物は解凍後にヘッダを照合し、旧形式用の v0.2.0 でそのまま読めると仮定しないでください。
+[デジタル庁の変更案内](https://www.digital.go.jp/policies/base_registry_address/csv-format-change)では 2027 年 1 月に町字 CSV の変更を予定しています。新しい配布物は解凍後にヘッダを照合し、旧形式用の v0.2.1 でそのまま読めると仮定しないでください。
 
 ## Step 3　入力ディレクトリの整形と配置
 

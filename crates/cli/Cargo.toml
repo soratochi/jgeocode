@@ -12,10 +12,10 @@ readme.workspace = true
 description = "Command-line tools for offline Japanese geocoding and dictionary distribution"
 
 [dependencies]
-jgeocode-core = { path = "../core", version = "=0.2.0", default-features = false }
-jgeocode-builder = { path = "../builder", version = "=0.2.0" }
+jgeocode-core = { path = "../core", version = "=0.2.1", default-features = false }
+jgeocode-builder = { path = "../builder", version = "=0.2.1" }
 serde_json.workspace = true
-jgeocode-format = { path = "../format", version = "=0.2.0" }
+jgeocode-format = { path = "../format", version = "=0.2.1" }
 bytemuck.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true

@@ -2,7 +2,7 @@
 
 日本の住所と座標をオフラインで相互検索する Rust ライブラリと CLI です。住所は一致した階層と未消費の原文を返し、複数の候補があれば曖昧な結果として返します。逆引きは自治体境界を先に判定し、辞書に海岸マージンがある場合はそれも考慮します。Raw 辞書は mmap で直接参照でき、検索ホットパスでヒープを確保しません。
 
-**v0.2.0** はソースコードと Linux x86_64・Windows x86_64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
+**v0.2.1** はソースコードと Linux x86_64・Windows x86_64 向けの CLI バイナリを配布します。原典と構築済み辞書は含みません。下記の合成例で試した後、実利用には各提供元の規約を確認・同意のうえ、辞書を自分で構築してください。
 
 [変更履歴](CHANGELOG.md) · [全国計測値](eval/baselines/perf_baseline.json) · [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE)
 
@@ -163,7 +163,7 @@ jgeocode — オフライン日本住所検索
 
 `jgeocode-core` は既定で `mmap` と `reverse` を有効にする。`--no-default-features` では呼び出し側が用意したバイト列から正引きできる。
 
-v0.1.0 から移行する場合は、[Rust API の変更と移行方法](CHANGELOG.md#changed--breaking-changes-rust-library-api)を確認してください。v0.2.0 では `GeocodeStatus::Ambiguous` が `AmbiguousDetail` を直接保持し、`candidates` は最大 16 件の `ArrayVec` です。旧版の `Box` や `Vec` を明示して構築する Rust コードでは型の変更が必要です。総候補数、順位と CLI JSON の形式は従来どおりです。ヒープを使わない分、結果型のスタック使用量は増えます。
+v0.1.0 から移行する場合は、[Rust API の変更と移行方法](CHANGELOG.md#changed--breaking-changes-rust-library-api)を確認してください。v0.2.0 では `GeocodeStatus::Ambiguous` が `AmbiguousDetail` を直接保持し、`candidates` は最大 16 件の `ArrayVec` です。旧版の `Box` や `Vec` を明示して構築する Rust コードでは型の変更が必要です。v0.2.1 では候補の重複集計や順位付けを修正し、警告を追加しました。CLI JSON の形式は維持しています。ヒープを使わない分、結果型のスタック使用量は増えます。
 
 Compact の Raw v2 は `TrieTownFC`（19）に自治体別の 32 キー単位の前方圧縮列を格納します。段階 A 正規化と原文位置の対応は従来と共通です。全前方一致の列挙はバケットをまたぎます。町字の欠損座標を省略し、混合セルの番号はビットマスクと累積件数から復元します。Raw v2 は `open` でもキーや境界の構造を検査します。v0.1.0 リーダーでは開けません。
 
@@ -230,7 +230,7 @@ ISJ 補完ではまず市域外を隔離する。次に同一町字の市域内 
 
 ## CLI アーカイブの確認
 
-[リリースワークフロー](.github/workflows/release.yml) は v0.2.0 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）と Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
+[リリースワークフロー](.github/workflows/release.yml) は v0.2.1 の GitHub Releases 向けに、Linux x86_64（`x86_64-unknown-linux-gnu`、`.tar.gz`）と Windows x86_64（`x86_64-pc-windows-msvc`、`.zip`）の CLI と両ライセンスをまとめます。配布アーカイブの SHA-256 を `SHA256SUMS.txt` の該当行と比較してください。Linux では `sha256sum`、macOS では `shasum -a 256`、Windows では PowerShell の `Get-FileHash -Algorithm SHA256` を利用できます。
 
 macOS（Apple Silicon / Intel）やその他の環境では Rust 1.85.1 以上と C コンパイラを用意し、ソースのルートで `cargo build --release -p jgeocode-cli` を実行してください。
 
