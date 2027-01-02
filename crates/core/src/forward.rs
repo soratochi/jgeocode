@@ -659,7 +659,7 @@ impl View<'_> {
         }
         let mut sub = 0u16;
         let mut after = next + skip(s.rest(next), false);
-        let separate = s.rest(next).starts_with([' ', '号'])
+        let mut separate = s.rest(next).starts_with([' ', '号'])
             || read(after).is_some_and(|(_, p)| {
                 building(p)
                     || (a.address_system == AddressSystem::JukyoHyoji
@@ -692,7 +692,55 @@ impl View<'_> {
             after = next + skip(s.rest(next), false)
         }
         let key = (u64::from(main) << 16) | u64::from(sub);
-        let Some(b) = find(self.bk, self.blocks, t, key) else {
+        let mut block = find(self.bk, self.blocks, t, key);
+        let residence = |b, pos| {
+            let (n, p) = read(pos).filter(|(n, _)| *n < 1 << 20)?;
+            // A registered main number takes precedence over a possible room suffix.
+            if let Some(i) = find(self.rk, self.addresses, b, n << 12) {
+                return Some((i, n, None, p));
+            }
+            let step = skip(s.rest(p), false);
+            if step == 0 || s.rest(p).starts_with(['号', ' ']) {
+                return None;
+            }
+            let (branch, end_sub) =
+                read(p + step).filter(|(v, end)| *v > 0 && *v < 4096 && !building(*end))?;
+            let i = find(self.rk, self.addresses, b, (n << 12) | branch)?;
+            Some((i, n, Some(branch as u16), end_sub))
+        };
+        // A-B can be either block A, residence B or a registered block A-B.
+        // Explicit 番 and 号 delimit the block and residence respectively.
+        let mut selected = None;
+        if a.address_system == AddressSystem::JukyoHyoji
+            && after > next
+            && !s.rest(next).starts_with([' ', '号', '番'])
+        {
+            let branched = read(after).and_then(|(n, p)| {
+                let branch = u16::try_from(n).ok()?;
+                if branch == 0 || building(p) || s.rest(p).starts_with('号') {
+                    return None;
+                }
+                let i = find(self.bk, self.blocks, t, key | u64::from(branch))?;
+                Some((i, branch, p))
+            });
+            if let Some((i, branch, p)) = branched {
+                if !separate {
+                    selected = block.and_then(|b| residence(b, after));
+                }
+                if selected.is_some() {
+                    *w |= W::BLOCK_INTERPRETATION_CONFLICT;
+                } else {
+                    block = Some(i);
+                    sub = branch;
+                    next = p;
+                    after = p + skip(s.rest(p), false);
+                    separate = s.rest(p).starts_with(' ')
+                        || read(after)
+                            .is_some_and(|(_, end)| building(end) || s.rest(end).starts_with('番'));
+                }
+            }
+        }
+        let Some(b) = block else {
             *w |= W::BLOCK_NOT_FOUND;
             return;
         };
@@ -708,29 +756,11 @@ impl View<'_> {
             *w |= W::TRAILING_NUMERIC_RESIDUAL;
             return;
         }
-        let Some((n, p)) = read(after).filter(|(n, _)| *n < 1 << 20) else {
+        let Some((i, n, branch, p)) = selected.or_else(|| residence(b, after)) else {
             *w |= W::RSDT_NOT_FOUND;
             return;
         };
-        let mut p = p;
-        let i = if let Some(i) = find(self.rk, self.addresses, b, n << 12) {
-            i
-        } else {
-            // A registered main number takes precedence over a possible room suffix.
-            let step = skip(s.rest(p), false);
-            let branch = read(p + step).filter(|(sub, _)| {
-                step > 0 && *sub > 0 && *sub < 4096 && !s.rest(p).starts_with(['号', ' '])
-            });
-            let Some((sub, end_sub, i)) = branch.and_then(|(sub, pos)| {
-                Some((sub, pos, find(self.rk, self.addresses, b, (n << 12) | sub)?))
-            }) else {
-                *w |= W::RSDT_NOT_FOUND;
-                return;
-            };
-            a.rsdt_sub = Some(sub as u16);
-            p = end_sub;
-            i
-        };
+        a.rsdt_sub = branch;
         a.match_level = Rsdt;
         a.rsdt_num = Some(n);
         self.point(a, i, self.rf, self.ry, self.rx, 1);
