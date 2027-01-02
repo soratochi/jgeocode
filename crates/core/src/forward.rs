@@ -649,12 +649,15 @@ impl View<'_> {
             return;
         };
         let building = |pos| {
+            let rest = s.rest(pos);
+            // A cut-off 号 may still be 号室. Keep the preceding number in the residual.
+            let truncated = s.warnings.contains(W::SCAN_TRUNCATED) && !rest.is_empty();
             [
                 "号室", "号館", "番館", "号棟", "番棟", "番街", "階", "棟", "室", "丁目",
             ]
             .iter()
-            .any(|suffix| s.rest(pos).starts_with(suffix))
-                || s.rest(pos).starts_with(|c: char| {
+            .any(|suffix| rest.starts_with(suffix) || (truncated && suffix.starts_with(rest)))
+                || rest.starts_with(|c: char| {
                     c.is_ascii_alphabetic() || matches!(c,'ァ'..='ヿ'|'ｦ'..='ﾟ') && !separator(c)
                 })
         };

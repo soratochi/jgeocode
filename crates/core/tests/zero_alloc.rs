@@ -307,6 +307,24 @@ fn check_scan_limit(dir: &std::path::Path) {
                 );
             }
         }
+        if full {
+            // Cut before, within and after each character of the suffix.
+            for suffix in ["号室", "号館", "丁目", "番館", "号棟", "番棟", "番街"] {
+                for pad in 484..=491 {
+                    let block = format!("{}新宿区試験町1", " ".repeat(pad));
+                    let residual = format!("1{suffix}");
+                    check(
+                        &format!("{block}-{residual}"),
+                        MatchLevel::Block,
+                        &block,
+                        &residual,
+                    );
+                }
+            }
+            // A complete 号 at the actual end still denotes a residence.
+            let address = format!("{}新宿区試験町1-1号", " ".repeat(488));
+            check(&address, MatchLevel::Rsdt, &address, "");
+        }
         for building in [String::new(), "建物".repeat(100)] {
             let input = format!("新宿区試験町東1-1{building}");
             if full {
