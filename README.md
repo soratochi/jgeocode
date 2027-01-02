@@ -24,6 +24,8 @@ jgeocode pack demo.jagc demo.jagcp --level 9 --threads 2
 jgeocode unpack demo.jagcp restored.jagc --verify
 ```
 
+正引きは原文の先頭 512 バイトまでを UTF-8 の文字単位で走査します。未走査部分がある場合は `SCAN_TRUNCATED` を返します。町字の一致が打ち切り位置に達した場合は自治体までの一致にとどめ、町字以降を `residual` に残します。長い建物名などが続いても、走査範囲内で確定した街区・住居番号は維持します。
+
 正引きの JSON 出力例（上の合成データ、全フィールド）。住所・ID・座標はテスト専用です。
 
 ```json

@@ -18,6 +18,7 @@ impl<'a> Scan<'a> {
         for (i, c) in raw.char_indices() {
             let end = i + c.len_utf8();
             if end > MAX_ADDR_SCAN_BYTES {
+                s.warnings |= W::SCAN_TRUNCATED;
                 break;
             }
             if let Some(ch) = jgeocode_format::comparison_char(c, s.text.ends_with(' ')) {
