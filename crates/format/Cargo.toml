@@ -18,5 +18,5 @@ crc32fast.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]
-jgeocode-builder = { path = "../builder", version = "=0.2.1", default-features = false }
-jgeocode-core = { path = "../core", version = "=0.2.1", default-features = false }
+jgeocode-builder = { path = "../builder", version = "=0.2.2", default-features = false }
+jgeocode-core = { path = "../core", version = "=0.2.2", default-features = false }
