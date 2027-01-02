@@ -106,6 +106,15 @@ fn zero_alloc() {
         .unwrap()
         .bytes;
     let d = Dict::open_verified(&data).unwrap();
+    for (input, tail) in [
+        ("八王子市三崎町5 101号室", "5 101号室"),
+        ("八王子市三崎町4 101号室", "101号室"),
+    ] {
+        COUNT.store(0, Relaxed);
+        let result = d.geocode(input);
+        assert_eq!(COUNT.load(Relaxed), 0);
+        assert!(matches!(result.status, GeocodeStatus::Resolved(a) if a.residual == tail));
+    }
     let long = format!("新宿区西新宿2-8-1 {}", "配送メモ".repeat(4096));
     for addr in [
         "東京都新宿区西新宿2-8-1",

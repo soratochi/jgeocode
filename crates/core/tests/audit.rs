@@ -119,6 +119,49 @@ fn structure() {
     assert!(d.try_forward("unknown").is_ok())
 }
 #[test]
+fn unregistered_parcel_before_room_stays_in_residual() {
+    let bytes = mini();
+    let d = Dict::open_verified(&bytes).unwrap();
+    let town = "東京都八王子市三崎町";
+    for (tail, matched, residual) in [
+        ("5", "", "5"),
+        ("5 101号室", "", "5 101号室"),
+        ("5-101号室", "", "5-101号室"),
+        ("5番地101号室", "", "5番地101号室"),
+        ("５　１０１号室", "", "５　１０１号室"),
+        ("3 101号室", "", "3 101号室"),
+        // 4-11 exists, so retain the main number regardless of the room number.
+        ("4 11号室", "4", "11号室"),
+        ("4 101号室", "4", "101号室"),
+    ] {
+        let input = format!("{town}{tail}");
+        let result = d.try_forward(&input).unwrap();
+        let GeocodeStatus::Resolved(a) = result.status else {
+            panic!("{tail}");
+        };
+        assert_eq!(a.match_level, MatchLevel::Town);
+        assert_eq!(a.matched_raw, format!("{town}{matched}"), "{tail}");
+        assert_eq!(a.residual, residual, "{tail}");
+        assert!(result.warnings.contains(WarningFlags::BLOCK_NOT_FOUND));
+        if tail.ends_with("号室") {
+            assert!(
+                result
+                    .warnings
+                    .contains(WarningFlags::TRAILING_NUMERIC_RESIDUAL)
+            );
+        }
+    }
+    let GeocodeStatus::Resolved(a) = d.geocode("八王子市三崎町4-11").status else {
+        panic!("registered parcel");
+    };
+    assert_eq!(a.match_level, MatchLevel::Block);
+    assert_eq!(
+        (a.block_num, a.block_sub, a.residual),
+        (Some(4), Some(11), "")
+    );
+}
+
+#[test]
 fn suffixes() {
     use MatchLevel::*;
     let bytes = mini();

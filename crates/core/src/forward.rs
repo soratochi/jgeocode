@@ -679,9 +679,17 @@ impl View<'_> {
             && separate
         {
             *w |= W::TRAILING_NUMERIC_RESIDUAL;
-            if find(self.bk, self.blocks, t, u64::from(main) << 16).is_none() {
+            // The first key at or above (main, 0) may be a registered branch.
+            // Only consume the main number if this town actually contains it.
+            let key = u64::from(main) << 16;
+            let first = range(self.blocks, t)
+                .and_then(|r| self.bk.get(r))
+                .and_then(|keys| keys.get(keys.partition_point(|&k| k < key)));
+            if first != Some(&key) {
                 *w |= W::BLOCK_NOT_FOUND;
-                *end = after;
+                if first.is_some_and(|&k| k >> 16 == u64::from(main)) {
+                    *end = after;
+                }
                 return;
             }
         }
