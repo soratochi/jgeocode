@@ -31,6 +31,7 @@ fn zero_alloc() {
     let control = std::hint::black_box(Box::new(123u64));
     assert!(COUNT.load(Relaxed) > 0);
     drop(control);
+    check_duplicate_municipalities();
     for n in [32, 33] {
         let mut body = String::new();
         for (i, code) in (130000..140000)
@@ -320,6 +321,47 @@ fn check_town_routes(dir: &std::path::Path) {
                 matches!(direct.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count==n)
             );
         }
+    }
+}
+
+fn check_duplicate_municipalities() {
+    // Omitting the ward and matching the ward alone emit the same ID.
+    for (id, town, query, level) in [
+        (1, "本町", "試験区未知町", MatchLevel::Municipality),
+        (1, "本町", "試験区", MatchLevel::Municipality),
+        (1, "本町", "試験区試験区本町1", MatchLevel::Block),
+        (0, "", "試験区1", MatchLevel::Block),
+    ] {
+        let body = row(131016, "試験区", id, town).replace("試験区,,", "試験区,試験区,");
+        let bytes = fixture(&body).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode(query);
+        assert_eq!(COUNT.load(Relaxed), 0);
+        assert!(
+            matches!(result.status, GeocodeStatus::Resolved(a) if a.match_level == level),
+            "{query}"
+        );
+    }
+    for n in [2, 32, 33] {
+        let mut body = String::new();
+        for code in (130000..140000)
+            .filter(|&v| jgeocode_format::validate_lg_code(v))
+            .take(n)
+        {
+            body += &row(code, "試験区", 1, "本町").replace("試験区,,", "試験区,試験区,");
+        }
+        let bytes = fixture(&body).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode("試験区");
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Ambiguous(a) = result.status else {
+            panic!("distinct municipalities must remain ambiguous");
+        };
+        assert_eq!(a.reason, AmbiguityReason::MultipleMunicipalities);
+        assert_eq!(usize::from(a.total_candidate_count), n);
+        assert_eq!(a.candidates.len(), n.min(16));
     }
 }
 
