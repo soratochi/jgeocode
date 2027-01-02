@@ -32,6 +32,7 @@ fn zero_alloc() {
     assert!(COUNT.load(Relaxed) > 0);
     drop(control);
     check_duplicate_municipalities();
+    check_branched_blocks();
     for n in [32, 33] {
         let mut body = String::new();
         for (i, code) in (130000..140000)
@@ -321,6 +322,68 @@ fn check_town_routes(dir: &std::path::Path) {
                 matches!(direct.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count==n)
             );
         }
+    }
+}
+
+fn check_branched_blocks() {
+    let entry = |branch, number| {
+        row(131041, "新宿区", 1, "試験町")
+            .replace("false,1,0,,,", &format!("true,1,{branch},{number},0,"))
+    };
+    let ordinary = entry(0, 2);
+    let branched = entry(2, 3);
+    let both = format!("{ordinary}{branched}");
+    let other = format!("{}{branched}", entry(0, 9));
+    for (rows, tail, sub, number, residual, conflict) in [
+        (&branched, "1-2-3", Some(2), Some(3), "", false),
+        (&branched, "1-2", Some(2), None, "", false),
+        (
+            &branched,
+            "1-2-3-101号室",
+            Some(2),
+            Some(3),
+            "101号室",
+            false,
+        ),
+        (&branched, "1-2-3号室", Some(2), None, "3号室", false),
+        (&ordinary, "1-2", None, Some(2), "", false),
+        (&both, "1-2", None, Some(2), "", true),
+        (&both, "1-2-3", None, Some(2), "3", true),
+        (&both, "1番2号", None, Some(2), "", false),
+        (&both, "1-2番3号", Some(2), Some(3), "", false),
+        (&other, "1-2-3", Some(2), Some(3), "", false),
+    ] {
+        let bytes = fixture(rows).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        let input = format!("新宿区試験町{tail}");
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode(&input);
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Resolved(a) = result.status else {
+            panic!("{tail}")
+        };
+        assert_eq!(a.block_num, Some(1), "{tail}");
+        assert_eq!(a.block_sub, sub, "{tail}");
+        assert_eq!(a.rsdt_num, number, "{tail}");
+        assert_eq!(
+            a.match_level,
+            if number.is_some() {
+                MatchLevel::Rsdt
+            } else {
+                MatchLevel::Block
+            }
+        );
+        assert_eq!(a.residual, residual, "{tail}");
+        assert_eq!(
+            result.warnings.contains(W::BLOCK_INTERPRETATION_CONFLICT),
+            conflict,
+            "{tail}"
+        );
+        assert!(
+            !result
+                .warnings
+                .intersects(W::BLOCK_NOT_FOUND | W::RSDT_NOT_FOUND)
+        );
     }
 }
 

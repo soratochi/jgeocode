@@ -129,6 +129,7 @@ const PREF_INFERRED              = 1 << 0;  // 県名省略キー経由で照合
         const SUSPICIOUS_BOUNDARY        = 1 << 11; // 町字末尾の区切りが不自然
         const INVISIBLE_CHAR_STRIPPED    = 1 << 12; // 制御文字・不可視文字を除去
         const WARD_INFERRED              = 1 << 13; // 政令市区名省略を補完
+        const BLOCK_INTERPRETATION_CONFLICT = 1 << 15; // 枝付き街区にも一致し、通常の住居番号を優先
     }
 }
 pub struct FallbackPolicy {
