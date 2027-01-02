@@ -13,7 +13,7 @@ description = "Streaming dictionary builder for Japanese address data"
 
 [dependencies]
 geo = {version="=0.31.0",default-features=false}
-jgeocode-format = { path = "../format", version = "=0.2.1" }
+jgeocode-format = { path = "../format", version = "=0.2.2" }
 bytemuck.workspace = true
 csv.workspace = true
 serde.workspace = true

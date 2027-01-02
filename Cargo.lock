@@ -330,7 +330,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jgeocode-builder"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "jgeocode-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "jgeocode-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "jgeocode-format"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bitflags",
  "bytemuck",
