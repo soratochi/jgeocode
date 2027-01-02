@@ -72,18 +72,40 @@ fn build_publishes_dictionary_only_with_audit() {
 
 #[test]
 fn help() {
-    for cmd in ["", "forward", "build", "verify", "attribution", "reverse"] {
+    for cmd in [
+        "",
+        "forward",
+        "build",
+        "verify",
+        "attribution",
+        "reverse",
+        "bench",
+        "pack",
+        "unpack",
+    ] {
         for flag in ["--help", "help", "-h", "--version", "-V"] {
             let mut args = vec![];
             if !cmd.is_empty() {
                 args.push(cmd)
             }
             args.push(flag);
-            cli(&args, true);
+            let output = cli(&args, true);
+            if matches!(flag, "--version" | "-V") {
+                assert_eq!(
+                    output.trim(),
+                    concat!("jgeocode ", env!("CARGO_PKG_VERSION"))
+                );
+            } else {
+                assert!(output.contains("forward [--verify]"));
+            }
         }
         cli(&[cmd], false);
     }
     cli(&["unknown"], false);
+    for flag in ["--version", "-V", "--help", "-h"] {
+        assert!(cli(&["bogus", flag], false).contains("unknown command bogus"));
+    }
+    assert!(cli(&["forward", "--help", "--", "-V"], true).contains("forward [--verify]"));
 }
 #[test]
 fn polygon_and_multipolygon_require_closed_rings() {
@@ -167,6 +189,12 @@ fn policies() {
     bytes.extend(fs::read(base.join("source.json")).unwrap());
     fs::write(dir.join("source.json"), bytes).unwrap();
     cli(&["build", source, path], true);
+    for literal in ["--help", "-h", "--version", "-V", "help"] {
+        let output = cli(&["forward", "--json", path, "--", literal], true);
+        let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["status"], "Unresolved");
+        assert_eq!(result["input_byte_len"], literal.len());
+    }
     cli(
         &["forward", path, "東京都新宿区西新宿2-8-1", "--verify"],
         true,

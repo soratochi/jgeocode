@@ -223,14 +223,17 @@ fn run() -> Result<()> {
         "verify",
         "reverse",
     ];
+    let known = commands.contains(&cmd.as_str());
+    let mut options = rest.iter().take_while(|s| *s != "--");
     if matches!(cmd.as_str(), "help" | "--help" | "-h")
-        || commands.contains(&cmd.as_str())
-            && (rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) || rest == ["help"])
+        || known && (options.any(|s| matches!(s.as_str(), "-h" | "--help")) || rest == ["help"])
     {
         println!("{HELP}");
         return Ok(());
     }
-    if matches!(cmd.as_str(), "--version" | "-V") || rest == ["--version"] || rest == ["-V"] {
+    if matches!(cmd.as_str(), "--version" | "-V")
+        || known && (rest == ["--version"] || rest == ["-V"])
+    {
         println!("jgeocode {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
