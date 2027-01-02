@@ -18,20 +18,164 @@ fn cli(args: &[&str], ok: bool) -> String {
     String::from_utf8(msg).unwrap()
 }
 #[test]
+fn build_publishes_dictionary_only_with_audit() {
+    let dir = std::env::temp_dir().join(format!("jgeocode-publish-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join("demo.jagc");
+    let audit = dir.join("build_audit.json");
+    let path = out.to_str().unwrap();
+    let build = |ok| {
+        cli(
+            &[
+                "build",
+                "--profile",
+                "compact",
+                "../../eval/fixtures/reverse_dict",
+                path,
+            ],
+            ok,
+        );
+    };
+    fs::create_dir(&audit).unwrap();
+    build(false);
+    assert!(!out.exists());
+    assert!(audit.is_dir());
+    fs::remove_dir(&audit).unwrap();
+
+    // An invalid dictionary destination must not leave a new audit behind.
+    fs::create_dir(&out).unwrap();
+    build(false);
+    assert!(!audit.exists());
+    fs::remove_dir(&out).unwrap();
+    build(true);
+    let bytes = fs::read(&out).unwrap();
+    let record = fs::read(&audit).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(json["smoke"]["verified"], true);
+    assert_eq!(json["total_bytes"], bytes.len());
+    let count = fs::read_dir(&dir).unwrap().count();
+
+    let backup = dir.join(".jgeocode-build-backup");
+    fs::create_dir(&backup).unwrap();
+    cli(&["build", "../../eval/fixtures/mini_dict", path], false);
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    assert_eq!(fs::read(&audit).unwrap(), record);
+    fs::remove_dir(backup).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), count);
+
+    cli(&["build", "../../eval/fixtures/mini_dict", path], true);
+    cli(&["verify", path], true);
+    assert_ne!(fs::read(&out).unwrap(), bytes);
+    assert_ne!(fs::read(&audit).unwrap(), record);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn help() {
-    for cmd in ["", "forward", "build", "verify", "attribution", "reverse"] {
+    for cmd in [
+        "",
+        "forward",
+        "build",
+        "verify",
+        "attribution",
+        "reverse",
+        "bench",
+        "pack",
+        "unpack",
+    ] {
         for flag in ["--help", "help", "-h", "--version", "-V"] {
             let mut args = vec![];
             if !cmd.is_empty() {
                 args.push(cmd)
             }
             args.push(flag);
-            cli(&args, true);
+            let output = cli(&args, true);
+            if matches!(flag, "--version" | "-V") {
+                assert_eq!(
+                    output.trim(),
+                    concat!("jgeocode ", env!("CARGO_PKG_VERSION"))
+                );
+            } else {
+                assert!(output.contains("forward [--verify]"));
+            }
         }
         cli(&[cmd], false);
     }
     cli(&["unknown"], false);
+    for flag in ["--version", "-V", "--help", "-h"] {
+        assert!(cli(&["bogus", flag], false).contains("unknown command bogus"));
+    }
+    assert!(cli(&["forward", "--help", "--", "-V"], true).contains("forward [--verify]"));
 }
+#[test]
+fn polygon_and_multipolygon_require_closed_rings() {
+    use serde_json::{Value, json};
+    let dir = std::env::temp_dir().join(format!("jgeocode-rings-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let base = std::path::Path::new("../../eval/fixtures/reverse_dict");
+    for name in ["source.json", "abr.csv"] {
+        fs::copy(base.join(name), dir.join(name)).unwrap();
+    }
+    let mut data: Value =
+        serde_json::from_slice(&fs::read(base.join("boundary.geojson")).unwrap()).unwrap();
+    let multi = data["features"][0]["geometry"].clone();
+    let polygon = json!({"type":"Polygon", "coordinates":multi["coordinates"][0]});
+    let out = dir.join("test.jagc");
+    let mut check = |geometry: &Value, error: Option<&str>| {
+        data["features"][0]["geometry"] = geometry.clone();
+        fs::write(dir.join("boundary.geojson"), data.to_string()).unwrap();
+        for profile in ["compact", "lite"] {
+            let path = out.to_str().unwrap();
+            let msg = cli(
+                &["build", "--profile", profile, dir.to_str().unwrap(), path],
+                error.is_none(),
+            );
+            if let Some(reason) = error {
+                assert!(msg.contains(reason), "{profile}: {msg}");
+                assert!(!out.exists());
+            } else {
+                cli(&["verify", path], true);
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    };
+    for shape in [&polygon, &multi] {
+        check(shape, None);
+        for (ring, error) in [
+            (
+                json!([[139, 35, "a"], [139.1, 35], [139.2, 35.1], [139, 35, "b"]]),
+                "invalid extra coordinate",
+            ),
+            (
+                json!([[139, 35], [139.1, 35], [139.2, 35], [139, 35]]),
+                "zero-area exterior ring",
+            ),
+        ] {
+            let mut bad = shape.clone();
+            if bad["type"] == "MultiPolygon" {
+                bad["coordinates"][1][0] = ring;
+            } else {
+                bad["coordinates"][0] = ring;
+            }
+            check(&bad, Some(error));
+        }
+        for index in [0, 1] {
+            let mut open = shape.clone();
+            let rings = if open["type"] == "MultiPolygon" {
+                &mut open["coordinates"][0]
+            } else {
+                &mut open["coordinates"]
+            };
+            rings[index].as_array_mut().unwrap().pop();
+            check(&open, Some("unclosed ring"));
+        }
+    }
+    let mut later = multi.clone();
+    later["coordinates"][1][0].as_array_mut().unwrap().pop();
+    check(&later, Some("unclosed ring"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn policies() {
     let dir = std::env::temp_dir().join(format!("jgeocode-opts-{}", std::process::id()));
@@ -45,6 +189,12 @@ fn policies() {
     bytes.extend(fs::read(base.join("source.json")).unwrap());
     fs::write(dir.join("source.json"), bytes).unwrap();
     cli(&["build", source, path], true);
+    for literal in ["--help", "-h", "--version", "-V", "help"] {
+        let output = cli(&["forward", "--json", path, "--", literal], true);
+        let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["status"], "Unresolved");
+        assert_eq!(result["input_byte_len"], literal.len());
+    }
     cli(
         &["forward", path, "東京都新宿区西新宿2-8-1", "--verify"],
         true,

@@ -77,24 +77,76 @@ fn rank(
         a.machiaza_id,
     )
 }
-fn ranked<'i>(
-    items: impl Iterator<Item = AmbiguousCandidate<'i>>,
-) -> ArrayVec<AmbiguousCandidate<'i>, MAX_AMBIGUOUS_CANDIDATES> {
+type Ranked<'i> = ArrayVec<AmbiguousCandidate<'i>, MAX_AMBIGUOUS_CANDIDATES>;
+
+fn insert_ranked<'i>(v: &mut Ranked<'i>, item: AmbiguousCandidate<'i>) {
     // Stable top-k: insert after equal ranks, never prune by match depth.
-    let mut v = ArrayVec::new();
-    for item in items {
-        let key = rank(&item);
-        let pos = v.partition_point(|x| rank(x) <= key);
-        if pos < MAX_AMBIGUOUS_CANDIDATES {
-            if v.is_full() {
-                v.pop();
+    let key = rank(&item);
+    let pos = v.partition_point(|x| rank(x) <= key);
+    if pos < MAX_AMBIGUOUS_CANDIDATES {
+        if v.is_full() {
+            v.pop();
+        }
+        v.insert(pos, item)
+    }
+}
+const TOWN_WINDOW: usize = 64;
+type Towns = Candidates<TownCand, TOWN_WINDOW>;
+type TownKey = (u16, Option<u32>, usize);
+
+impl TownCand {
+    fn key(&self) -> TownKey {
+        (self.muni.m, self.t, self.end)
+    }
+}
+
+// On overflow, replay survivors in disjoint batches of the smallest unseen
+// keys. Only finalize a key after seeing every route to it in this pass.
+#[inline(never)]
+fn distinct_towns(
+    mut replay: impl FnMut(&mut dyn FnMut(TownCand)),
+    mut merge: impl FnMut(&mut TownCand, TownCand),
+    mut visit: impl FnMut(TownCand),
+) -> u16 {
+    let mut after = None;
+    let mut count = 0u16;
+    loop {
+        let mut batch = ArrayVec::<TownCand, TOWN_WINDOW>::new();
+        let mut more = false;
+        replay(&mut |candidate| {
+            let key = candidate.key();
+            if after.is_some_and(|last| key <= last) {
+                return;
             }
-            v.insert(pos, item)
+            match batch.binary_search_by_key(&key, TownCand::key) {
+                Ok(pos) => {
+                    if let Some(old) = batch.get_mut(pos) {
+                        merge(old, candidate);
+                    }
+                }
+                Err(pos) => {
+                    if batch.is_full() {
+                        more = true;
+                        if pos == TOWN_WINDOW {
+                            return;
+                        }
+                        batch.pop();
+                    }
+                    batch.insert(pos, candidate);
+                }
+            }
+        });
+        count = count.saturating_add(batch.len() as u16);
+        after = batch.last().map(TownCand::key);
+        batch.into_iter().for_each(&mut visit);
+        // Even after count saturation, later keys may affect rank or reason.
+        // Each non-final pass advances the exclusive bound by exactly 64 keys.
+        if !more {
+            return count;
         }
     }
-    v
 }
-type Towns = Candidates<TownCand, 64>;
+
 pub(super) fn source(f: u8) -> CoordSource {
     match (f & 14) >> 1 {
         1 => CoordSource::AbrRsdt,
@@ -228,7 +280,7 @@ impl View<'_> {
             },
         );
     }
-    fn towns_for(&self, s: &Scan, m: MuniCand, out: &mut Towns) {
+    fn towns_for(&self, s: &Scan, m: MuniCand, mut emit: impl FnMut(TownCand)) {
         // First pass determines dominance without retaining discarded prefixes.
         // Reuse the small common case for front-coded keys. Overflow and
         // Kyoto street retries retain the original two-pass enumeration.
@@ -273,9 +325,14 @@ impl View<'_> {
                 }
             }
         }
+        // A town ending at the scan limit may extend into unscanned input.
+        // Suppress shorter prefixes too, leaving the municipality fallback.
+        if best.0 && !s.complete(best.1) {
+            return;
+        }
         if !best.0 && starts(s.rest(m.end)) {
             if let Some(&t) = self.empty.get(m.m as usize).filter(|&&t| t != u32::MAX) {
-                out.push(TownCand {
+                emit(TownCand {
                     t: Some(t),
                     ..m.alone()
                 });
@@ -299,28 +356,33 @@ impl View<'_> {
                     return;
                 }
             }
-            if !out
-                .iter()
-                .any(|b| b.muni.m == m.m && b.t == c.t && b.end == c.end)
-            {
-                // Keep the best bounded window even when a later match ranks first.
-                if out.fixed.is_full() {
-                    let score = |x: &TownCand| self.resolve(s, *x).as_ref().map(rank);
-                    if let Some(worst) = out.fixed.iter_mut().max_by_key(|x| score(x)) {
-                        if score(&c) < score(worst) {
-                            *worst = c
-                        }
-                    }
-                    out.overflow += 1;
-                } else {
-                    out.push(c)
-                }
-            }
+            emit(c)
         };
         if replay {
             cache.into_iter().for_each(collect)
         } else {
             self.matches(s, m, start, collect)
+        }
+    }
+    fn merge_route(&self, s: &Scan, old: &mut TownCand, new: TownCand) {
+        // Same municipality, town and end. Prefer the better resolved rank,
+        // then the canonical spelling, with deterministic ties between routes.
+        let tie = |c: TownCand| {
+            (
+                c.w.contains(W::ALIAS_MATCHED),
+                c.w.bits(),
+                c.street,
+                c.muni.end,
+            )
+        };
+        let better = if old.w == new.w {
+            tie(new) < tie(*old)
+        } else {
+            let score = |c| self.resolve(s, c).as_ref().map(|a| (rank(a), tie(c)));
+            score(new).is_some_and(|n| score(*old).is_none_or(|o| n < o))
+        };
+        if better {
+            *old = new;
         }
     }
     fn search<'i>(&self, s: &Scan<'i>, out: &mut GeocodeResult<'i>) {
@@ -350,7 +412,18 @@ impl View<'_> {
             if s.rest(end).starts_with(' ') {
                 end += 1
             }
-            for &m in values {
+            // One terminal shares the match end and flags. Ward omission and
+            // ward-only keys can repeat an ID, even in existing dictionaries.
+            // Count it once before applying the municipality limit.
+            let sorted = values.is_sorted();
+            let mut previous = None;
+            for (i, &m) in values.iter().enumerate() {
+                if previous == Some(m)
+                    || (!sorted && values.get(..i).is_some_and(|seen| seen.contains(&m)))
+                {
+                    continue;
+                }
+                previous = Some(m);
                 if self.lg.get(m as usize).is_some() {
                     let candidate = MuniCand { m, end, w };
                     if munis.fixed.is_full() {
@@ -372,25 +445,42 @@ impl View<'_> {
                 W::PREF_INFERRED | W::GUN_OMITTED | W::WARD_INFERRED,
                 |w, m| w & m.w,
             );
+            let mut candidates = Ranked::new();
+            for a in munis.iter().filter_map(|m| self.resolve(s, m.alone())) {
+                insert_ranked(&mut candidates, a);
+            }
             out.status = GeocodeStatus::Ambiguous(AmbiguousDetail {
                 reason: AmbiguityReason::MultipleMunicipalities,
                 total_candidate_count: munis.len().try_into().unwrap_or(u16::MAX),
                 raw_input: s.raw,
-                candidates: ranked(munis.iter().filter_map(|m| self.resolve(s, m.alone()))),
+                candidates,
             });
             return;
         }
         let mut all = Towns::new();
-        for &m in munis.iter() {
-            // An explicit ward closes the city-only omission branch, including sibling wards.
-            if m.w.contains(W::WARD_INFERRED)
-                && munis
-                    .iter()
-                    .any(|v| v.end > m.end && !v.w.contains(W::WARD_INFERRED))
-            {
-                continue;
+        let eligible = || {
+            munis.iter().copied().filter(|m| {
+                // An explicit ward closes the city-only omission branch, including sibling wards.
+                !(m.w.contains(W::WARD_INFERRED)
+                    && munis
+                        .iter()
+                        .any(|v| v.end > m.end && !v.w.contains(W::WARD_INFERRED)))
+            })
+        };
+        for m in eligible() {
+            self.towns_for(s, m, |c| {
+                if all.overflow != 0 {
+                    return;
+                }
+                if let Some(old) = all.fixed.iter_mut().find(|b| b.key() == c.key()) {
+                    self.merge_route(s, old, c);
+                } else {
+                    all.push(c);
+                }
+            });
+            if all.overflow != 0 {
+                break;
             }
-            self.towns_for(s, m, &mut all)
         }
         if all.len() == 0 {
             for &m in munis.iter() {
@@ -419,21 +509,44 @@ impl View<'_> {
             }
             return;
         }
-        let reason = if all.iter().any(|x| x.muni.m != first.muni.m) {
+        let mut candidates = Ranked::new();
+        let mut multiple_munis = false;
+        let mut alias = false;
+        let mut common = W::PREF_INFERRED | W::WARD_INFERRED | W::GUN_OMITTED | W::OAZA_OMITTED;
+        let visit = |c: TownCand| {
+            multiple_munis |= c.muni.m != first.muni.m;
+            alias |= c.w.contains(W::ALIAS_MATCHED);
+            common &= c.w;
+            if let Some(a) = self.resolve(s, c) {
+                insert_ranked(&mut candidates, a);
+            }
+        };
+        let total_candidate_count = if all.overflow == 0 {
+            all.iter().copied().for_each(visit);
+            all.fixed.len() as u16
+        } else {
+            distinct_towns(
+                |emit| {
+                    for m in eligible() {
+                        self.towns_for(s, m, &mut *emit);
+                    }
+                },
+                |old, new| self.merge_route(s, old, new),
+                visit,
+            )
+        };
+        let reason = if multiple_munis {
             AmbiguityReason::MultipleMunicipalities
-        } else if all.iter().any(|c| c.w.contains(W::ALIAS_MATCHED)) {
+        } else if alias {
             AmbiguityReason::AliasCollision
         } else {
             AmbiguityReason::MultipleTowns
         };
-        out.warnings |= all.iter().fold(
-            W::PREF_INFERRED | W::WARD_INFERRED | W::GUN_OMITTED | W::OAZA_OMITTED,
-            |w, x| w & x.w,
-        );
+        out.warnings |= common;
         out.status = GeocodeStatus::Ambiguous(AmbiguousDetail {
             reason,
-            total_candidate_count: all.len().try_into().unwrap_or(u16::MAX),
-            candidates: ranked(all.iter().filter_map(|&c| self.resolve(s, c))),
+            total_candidate_count,
+            candidates,
             raw_input: s.raw,
         })
     }
@@ -551,7 +664,7 @@ impl View<'_> {
         }
         let mut sub = 0u16;
         let mut after = next + skip(s.rest(next), false);
-        let separate = s.rest(next).starts_with([' ', '号'])
+        let mut separate = s.rest(next).starts_with([' ', '号'])
             || read(after).is_some_and(|(_, p)| {
                 building(p)
                     || (a.address_system == AddressSystem::JukyoHyoji
@@ -584,7 +697,55 @@ impl View<'_> {
             after = next + skip(s.rest(next), false)
         }
         let key = (u64::from(main) << 16) | u64::from(sub);
-        let Some(b) = find(self.bk, self.blocks, t, key) else {
+        let mut block = find(self.bk, self.blocks, t, key);
+        let residence = |b, pos| {
+            let (n, p) = read(pos).filter(|(n, _)| *n < 1 << 20)?;
+            // A registered main number takes precedence over a possible room suffix.
+            if let Some(i) = find(self.rk, self.addresses, b, n << 12) {
+                return Some((i, n, None, p));
+            }
+            let step = skip(s.rest(p), false);
+            if step == 0 || s.rest(p).starts_with(['号', ' ']) {
+                return None;
+            }
+            let (branch, end_sub) =
+                read(p + step).filter(|(v, end)| *v > 0 && *v < 4096 && !building(*end))?;
+            let i = find(self.rk, self.addresses, b, (n << 12) | branch)?;
+            Some((i, n, Some(branch as u16), end_sub))
+        };
+        // A-B can be either block A, residence B or a registered block A-B.
+        // Explicit 番 and 号 delimit the block and residence respectively.
+        let mut selected = None;
+        if a.address_system == AddressSystem::JukyoHyoji
+            && after > next
+            && !s.rest(next).starts_with([' ', '号', '番'])
+        {
+            let branched = read(after).and_then(|(n, p)| {
+                let branch = u16::try_from(n).ok()?;
+                if branch == 0 || building(p) || s.rest(p).starts_with('号') {
+                    return None;
+                }
+                let i = find(self.bk, self.blocks, t, key | u64::from(branch))?;
+                Some((i, branch, p))
+            });
+            if let Some((i, branch, p)) = branched {
+                if !separate {
+                    selected = block.and_then(|b| residence(b, after));
+                }
+                if selected.is_some() {
+                    *w |= W::BLOCK_INTERPRETATION_CONFLICT;
+                } else {
+                    block = Some(i);
+                    sub = branch;
+                    next = p;
+                    after = p + skip(s.rest(p), false);
+                    separate = s.rest(p).starts_with(' ')
+                        || read(after)
+                            .is_some_and(|(_, end)| building(end) || s.rest(end).starts_with('番'));
+                }
+            }
+        }
+        let Some(b) = block else {
             *w |= W::BLOCK_NOT_FOUND;
             return;
         };
@@ -600,29 +761,11 @@ impl View<'_> {
             *w |= W::TRAILING_NUMERIC_RESIDUAL;
             return;
         }
-        let Some((n, p)) = read(after).filter(|(n, _)| *n < 1 << 20) else {
+        let Some((i, n, branch, p)) = selected.or_else(|| residence(b, after)) else {
             *w |= W::RSDT_NOT_FOUND;
             return;
         };
-        let mut p = p;
-        let i = if let Some(i) = find(self.rk, self.addresses, b, n << 12) {
-            i
-        } else {
-            // A registered main number takes precedence over a possible room suffix.
-            let step = skip(s.rest(p), false);
-            let branch = read(p + step).filter(|(sub, _)| {
-                step > 0 && *sub > 0 && *sub < 4096 && !s.rest(p).starts_with(['号', ' '])
-            });
-            let Some((sub, end_sub, i)) = branch.and_then(|(sub, pos)| {
-                Some((sub, pos, find(self.rk, self.addresses, b, (n << 12) | sub)?))
-            }) else {
-                *w |= W::RSDT_NOT_FOUND;
-                return;
-            };
-            a.rsdt_sub = Some(sub as u16);
-            p = end_sub;
-            i
-        };
+        a.rsdt_sub = branch;
         a.match_level = Rsdt;
         a.rsdt_num = Some(n);
         self.point(a, i, self.rf, self.ry, self.rx, 1);
@@ -664,5 +807,92 @@ impl View<'_> {
                 self.overflow,
             )
         })();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MuniCand, TownCand, TownKey, W, distinct_towns};
+
+    fn town((m, t, end): TownKey) -> TownCand {
+        TownCand {
+            t,
+            end,
+            ..MuniCand {
+                m,
+                end: 0,
+                w: W::empty(),
+            }
+            .alone()
+        }
+    }
+
+    #[test]
+    fn route_preference_uses_rank_then_canonical_spelling_in_either_order() {
+        let bytes = jgeocode_builder::build("../../eval/fixtures/mini_dict")
+            .unwrap()
+            .bytes;
+        let dict = super::Dict::open_verified(&bytes).unwrap();
+        let view = dict.view().unwrap();
+        let scan = super::Scan::new("");
+        let alias = TownCand {
+            w: W::ALIAS_MATCHED,
+            ..town((0, None, 0))
+        };
+        for (flags, expected) in [
+            (W::OAZA_OMITTED, W::OAZA_OMITTED),
+            (W::SUSPICIOUS_BOUNDARY, W::ALIAS_MATCHED),
+        ] {
+            let canonical = TownCand { w: flags, ..alias };
+            for (mut first, second) in [(canonical, alias), (alias, canonical)] {
+                view.merge_route(&scan, &mut first, second);
+                assert_eq!(first.w, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_towns_ignore_order_and_repeated_evictions() {
+        for n in [3, 64, 65, 128, 129] {
+            let mut keys: Vec<_> = (0..n)
+                .map(|i| ((i % 2) as u16, Some((i / 4) as u32), i / 2 % 2))
+                .collect();
+            for _ in 0..3 {
+                assert_eq!(
+                    distinct_towns(
+                        |visit| {
+                            for &key in keys.iter().chain(keys.iter().rev()) {
+                                visit(town(key));
+                            }
+                        },
+                        |_, _| {},
+                        |_| {}
+                    ),
+                    n as u16
+                );
+                keys.reverse();
+                keys.rotate_left(n / 3);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_towns_saturate_at_u16_max() {
+        let mut passes = 0;
+        let mut last = None;
+        let count = distinct_towns(
+            |visit| {
+                passes += 1;
+                for i in 0..=u16::MAX {
+                    visit(town((0, Some(u32::from(i)), 1)));
+                }
+                visit(town((1, Some(0), 1)));
+            },
+            |_, _| {},
+            |c| last = Some(c.key()),
+        );
+        assert_eq!(last, Some((1, Some(0), 1)));
+        assert_eq!(count, u16::MAX);
+        assert_eq!(passes, 1025);
     }
 }

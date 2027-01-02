@@ -9,11 +9,11 @@ struct Collection<'a> {
     features: Vec<&'a serde_json::value::RawValue>,
 }
 use super::*;
+use geo::{Area, Intersects, Simplify};
 use geo::{
     BooleanOps, BoundingRect, Buffer, Coord, Distance, Euclidean, LineString, MapCoords,
     MultiPolygon, Orient, Point, Polygon, orient::Direction,
 };
-use geo::{Intersects, Simplify};
 type Shape = MultiPolygon<f64>;
 
 // Thousands of islands may share one code. Avoid overlaying an ever-growing
@@ -53,7 +53,7 @@ fn crossed_ring_is_noded() {
         [139., 35.]
     ]]))
     .unwrap();
-    let land = MultiPolygon(vec![p]).union(&MultiPolygon(vec![]));
+    let land = checked_shape(&p).unwrap();
     assert!(land.contains(&Point::new(139.005, 35.001)));
     assert!(land.contains(&Point::new(139.005, 35.009)));
     assert!(!land.contains(&Point::new(139.001, 35.005)));
@@ -77,10 +77,29 @@ impl SpatialValidator for Land {
 fn polygon(v: &Value) -> Result<Polygon> {
     let mut lines = vec![];
     for ring in v.as_array().ok_or("rings")? {
+        let raw = ring.as_array().ok_or("ring")?;
+        if raw.len() < 4 {
+            return Err("short ring".into());
+        }
+        // Compare numeric positions before E7 rounding can hide an open ring.
+        let first = raw.first().and_then(Value::as_array).ok_or("longitude")?;
+        let last = raw.last().and_then(Value::as_array).ok_or("longitude")?;
+        if first
+            .iter()
+            .map(Value::as_f64)
+            .ne(last.iter().map(Value::as_f64))
+        {
+            return Err("unclosed ring".into());
+        }
         let mut pts = vec![];
-        for p in ring.as_array().ok_or("ring")? {
+        for p in raw {
             let x = p.get(0).and_then(Value::as_f64).ok_or("longitude")?;
             let y = p.get(1).and_then(Value::as_f64).ok_or("latitude")?;
+            if let Some(extra) = p.as_array().and_then(|position| position.get(2..)) {
+                if !extra.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) {
+                    return Err("invalid extra coordinate".into());
+                }
+            }
             if !(122.0..=154.).contains(&x) || !(20.0..=46.).contains(&y) {
                 return Err("polygon outside Japan grid".into());
             }
@@ -90,7 +109,8 @@ fn polygon(v: &Value) -> Result<Polygon> {
             });
         }
         pts.dedup();
-        if pts.len() < 3 {
+        // The closing point repeats the first vertex.
+        if !matches!(pts.as_slice(), [a, b, rest @ ..] if rest.iter().any(|p| p != a && p != b)) {
             return Err("short ring".into());
         }
         lines.push(LineString::new(pts))
@@ -100,6 +120,74 @@ fn polygon(v: &Value) -> Result<Polygon> {
         Polygon::new(lines.next().ok_or("empty polygon")?, lines.collect())
             .orient(Direction::Default),
     )
+}
+fn checked_shape(p: &Polygon) -> Result<Shape> {
+    // The signed area of a crossed ring can cancel even when both lobes
+    // contain land. Measure after even-odd overlay, excluding holes.
+    let empty = MultiPolygon(vec![]);
+    let shape = p.union(&empty);
+    let area = if p.interiors().is_empty() {
+        shape.unsigned_area()
+    } else {
+        Polygon::new(p.exterior().clone(), vec![])
+            .union(&empty)
+            .unsigned_area()
+    };
+    if area == 0.0 {
+        return Err("zero-area exterior ring".into());
+    }
+    Ok(shape)
+}
+
+#[test]
+fn extra_coordinates_and_exterior_area() {
+    let xy = json!([[139, 35], [140, 35], [139, 36], [139, 35]]);
+    let xyz = json!([
+        [139, 35, 1, 2],
+        [140, 35, -1.5],
+        [139, 36],
+        [139, 35, 1.0, 2]
+    ]);
+    assert_eq!(
+        polygon(&json!([xy])).unwrap(),
+        polygon(&json!([xyz])).unwrap()
+    );
+    let mut open = xyz.clone();
+    open[3][2] = json!(3);
+    assert_eq!(
+        polygon(&json!([open])).unwrap_err().to_string(),
+        "unclosed ring"
+    );
+    let mut invalid = xyz.clone();
+    invalid[1][2] = Value::Null;
+    assert!(polygon(&json!([xy, invalid])).is_err());
+    let flat = json!([[139, 35], [139.1, 35.00000001], [139.2, 35], [139, 35]]);
+    assert!(checked_shape(&polygon(&json!([flat, xy])).unwrap()).is_err());
+    assert!(checked_shape(&polygon(&json!([xy, flat])).unwrap()).is_ok());
+}
+
+#[test]
+fn ring_validation_before_and_after_e7_rounding() {
+    let a = json!([139, 35]);
+    let b = json!([140, 35]);
+    let c = json!([139, 36]);
+    let near = json!([139.00000001, 35]);
+    for ring in [
+        json!([a, b, c]),
+        json!([a, b, a]),
+        json!([a, b, near, a]),
+        json!([a, b, a, b, a]),
+    ] {
+        assert_eq!(
+            polygon(&json!([ring])).unwrap_err().to_string(),
+            "short ring"
+        );
+    }
+    assert_eq!(
+        polygon(&json!([[a, b, c, near]])).unwrap_err().to_string(),
+        "unclosed ring"
+    );
+    assert!(polygon(&json!([[a, b, c, [139.0, 35.0]]])).is_ok());
 }
 fn project(p: &Shape, k: f64) -> Shape {
     p.map_coords(|c| Coord {
@@ -244,11 +332,11 @@ impl Land {
             for p in polys {
                 // Even-odd overlay nodes self-intersections before dissolving features.
                 let polygon = polygon(p)?;
+                let shape = checked_shape(&polygon)?;
                 if mask_only && code != 0 && codes.binary_search(&code).is_err() {
                     outside.push(polygon);
                     continue;
                 }
-                let shape = MultiPolygon(vec![polygon]).union(&MultiPolygon(vec![]));
                 parts.entry(code).or_default().push(shape);
             }
         }

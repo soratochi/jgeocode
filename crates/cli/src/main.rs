@@ -82,6 +82,80 @@ impl Drop for Pending {
         let _ = fs::remove_file(&self.0);
     }
 }
+// The dictionary rename is the commit point. Reserve a sibling directory
+// exclusively so concurrent publishers cannot overwrite recovery files.
+fn publish_build(staged: &Path, out: &Path, logs: &[(&Path, &str)]) -> Result<()> {
+    let backup = out.with_file_name(".jgeocode-build-backup");
+    fs::create_dir(&backup)?;
+    let mut undo = Vec::with_capacity(logs.len());
+    let publish = (|| -> std::io::Result<()> {
+        for &(src, name) in logs {
+            let dest = out.with_file_name(name);
+            let old = match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_file() => {
+                    let saved = backup.join(name);
+                    fs::rename(&dest, &saved)?;
+                    Some(saved)
+                }
+                Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let installed = fs::rename(src, &dest);
+            if old.is_some() || installed.is_ok() {
+                undo.push((dest, old));
+            }
+            installed?;
+        }
+        fs::rename(staged, out)
+    })();
+    let mut failed = false;
+    for (dest, old) in undo.into_iter().rev() {
+        let cleanup = match (publish.is_ok(), old) {
+            (true, Some(saved)) => fs::remove_file(saved),
+            (false, Some(saved)) => fs::rename(saved, dest),
+            (false, None) => fs::remove_file(dest),
+            _ => Ok(()),
+        };
+        failed |= cleanup.is_err();
+    }
+    if failed || fs::remove_dir(&backup).is_err() {
+        if publish.is_err() {
+            return Err("出力の復元を確認してください (.jgeocode-build-backup)".into());
+        }
+        eprintln!("jgeocode: 出力済みですが .jgeocode-build-backup の削除に失敗しました");
+    }
+    publish?;
+    Ok(())
+}
+
+#[test]
+fn failed_dictionary_rename_restores_both_logs() {
+    let dir = env::temp_dir().join(format!("jgeocode-rollback-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join("old.jagc");
+    fs::write(&out, "original").unwrap();
+    let audit = dir.join("audit.part");
+    let log = dir.join("log.part");
+    let logs = [
+        (audit.as_path(), "build_audit.json"),
+        (log.as_path(), "quarantine_coords.jsonl"),
+    ];
+    for (src, name) in logs {
+        fs::write(src, "new").unwrap();
+        fs::write(dir.join(name), name).unwrap();
+    }
+    // Fail only the final rename, after both new logs have been installed.
+    assert!(publish_build(&dir.join("missing.part"), &out, &logs).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"original");
+    for (src, name) in logs {
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), name);
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn build_checked(
     path: &Path,
     lite: bool,
@@ -102,12 +176,13 @@ fn build_checked(
     let log_file = fs::File::create_new(&log_path)?;
     let staged_log = Pending(log_path);
     let mut log = std::io::BufWriter::new(log_file);
-    let result = if compact {
+    let mut result = if compact {
         jgeocode_builder::build_compact(path, &file, &mut log)?
     } else {
         jgeocode_builder::build_with_log(path, lite, &file, &mut log)?
     };
     log.flush()?;
+    log.get_ref().sync_all()?;
     drop(log);
     {
         #[cfg(all(windows, target_pointer_width = "64"))]
@@ -117,11 +192,21 @@ fn build_checked(
         let bytes = unsafe { memmap2::Mmap::map(&file)? };
         Dict::open_verified(&bytes)?;
     }
+    file.sync_all()?;
     drop(file);
-    fs::rename(&pending.0, out)?;
+    result.audit["smoke"] = json!({"verified":true});
+    let audit_path = out.with_extension(format!("audit.{}.part", std::process::id()));
+    let handle = fs::File::create_new(&audit_path)?;
+    let staged_audit = Pending(audit_path);
+    let mut audit = handle;
+    audit.write_all(&serde_json::to_vec_pretty(&result.audit)?)?;
+    audit.sync_all()?;
+    drop(audit);
+    let mut logs = vec![(staged_audit.0.as_path(), "build_audit.json")];
     if result.audit["source"].get("files").is_some() {
-        fs::rename(&staged_log.0, out.with_file_name("quarantine_coords.jsonl"))?;
+        logs.push((staged_log.0.as_path(), "quarantine_coords.jsonl"));
     }
+    publish_build(&pending.0, out, &logs)?;
     Ok(result)
 }
 fn run() -> Result<()> {
@@ -138,14 +223,17 @@ fn run() -> Result<()> {
         "verify",
         "reverse",
     ];
+    let known = commands.contains(&cmd.as_str());
+    let mut options = rest.iter().take_while(|s| *s != "--");
     if matches!(cmd.as_str(), "help" | "--help" | "-h")
-        || commands.contains(&cmd.as_str())
-            && (rest.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) || rest == ["help"])
+        || known && (options.any(|s| matches!(s.as_str(), "-h" | "--help")) || rest == ["help"])
     {
         println!("{HELP}");
         return Ok(());
     }
-    if matches!(cmd.as_str(), "--version" | "-V") || rest == ["--version"] || rest == ["-V"] {
+    if matches!(cmd.as_str(), "--version" | "-V")
+        || known && (rest == ["--version"] || rest == ["-V"])
+    {
         println!("jgeocode {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
@@ -275,12 +363,7 @@ fn run() -> Result<()> {
             )
             .into());
         }
-        let mut result = build_checked(path, lite, compact, out)?;
-        result.audit["smoke"] = json!({"verified":true});
-        fs::write(
-            out.with_file_name("build_audit.json"),
-            serde_json::to_vec_pretty(&result.audit)?,
-        )?;
+        let result = build_checked(path, lite, compact, out)?;
         println!("{} ({} bytes)", out.display(), result.audit["total_bytes"]);
         return Ok(());
     }

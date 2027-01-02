@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use jgeocode_core::{AmbiguityReason, MatchLevel};
+use jgeocode_core::{AmbiguityReason, MatchLevel, WarningFlags as W};
 use jgeocode_core::{Dict, GeocodeStatus};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -31,6 +31,8 @@ fn zero_alloc() {
     let control = std::hint::black_box(Box::new(123u64));
     assert!(COUNT.load(Relaxed) > 0);
     drop(control);
+    check_duplicate_municipalities();
+    check_branched_blocks();
     for n in [32, 33] {
         let mut body = String::new();
         for (i, code) in (130000..140000)
@@ -56,7 +58,7 @@ fn zero_alloc() {
             )
         }
     }
-    for n in [64, 65] {
+    for n in [3, 64, 65, 128, 129] {
         let mut body = String::new();
         for id in 1..=n {
             body += &row(131041, "新宿区", id, "本町")
@@ -70,9 +72,35 @@ fn zero_alloc() {
         assert!(
             matches!(r.status,GeocodeStatus::Resolved(a) if a.match_level==MatchLevel::Block&&a.machiaza_id.unwrap().0==n+1)
         );
+        COUNT.store(0, Relaxed);
+        let result = d.geocode("新宿区本町1");
+        assert_eq!(COUNT.load(Relaxed), 0);
         assert!(
-            matches!(d.geocode("新宿区本町1").status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count as u32==n&&a.reason==AmbiguityReason::MultipleTowns&&a.candidates.len()==16)
-        )
+            matches!(result.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count as u32==n&&a.reason==AmbiguityReason::MultipleTowns&&a.candidates.len()==(n as usize).min(16))
+        );
+        // Both the stem and the full spelling emit each town. Only the last
+        // town has block 1, so it must outrank even the first 64 entries.
+        let mut body = String::new();
+        for id in 1..=n {
+            let block = if id == n { 1 } else { 2 };
+            body += &format!(
+                "131041,東京都,,新宿区,,{id},本町一丁目,本町,1,,false,{block},0,,,350000000,1390000000,350001000,1390002000,,\n"
+            );
+        }
+        let bytes = fixture(&body).unwrap().bytes;
+        let d = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = d.geocode("新宿区本町1丁目1");
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Ambiguous(a) = result.status else {
+            panic!("expected multiple towns");
+        };
+        assert_eq!(a.reason, AmbiguityReason::MultipleTowns);
+        assert_eq!(u32::from(a.total_candidate_count), n);
+        assert_eq!(a.candidates.len(), (n as usize).min(16));
+        let best = &a.candidates.first().unwrap().resolved;
+        assert_eq!(best.match_level, MatchLevel::Block);
+        assert_eq!(best.machiaza_id.unwrap().0, n);
     }
     let data = jgeocode_builder::build("../../eval/fixtures/mini_dict")
         .unwrap()
@@ -130,6 +158,9 @@ fn zero_alloc() {
         .bytes;
     let mut fc = std::io::Cursor::new(Vec::new());
     jgeocode_builder::build_compact(&dir, &mut fc, &mut std::io::sink()).unwrap();
+    check_scan_limit(&dir);
+    check_town_routes(&dir);
+    check_municipalities_and_unnamed_towns();
     std::fs::remove_dir_all(&dir).unwrap();
     let da = Dict::open_verified(&da).unwrap();
     let fc = Dict::open_verified(fc.get_ref()).unwrap();
@@ -231,5 +262,267 @@ fn zero_alloc() {
                 assert_eq!(COUNT.load(Relaxed), 0)
             }
         }
+    }
+}
+
+fn check_scan_limit(dir: &std::path::Path) {
+    let header = include_str!("../../../eval/fixtures/mini_dict/abr.csv")
+        .lines()
+        .next()
+        .unwrap();
+    let mut csv = format!("{header}\n");
+    for (id, name) in [(1, "試験"), (2, "試験町"), (3, "試験町東")] {
+        csv += &row(131041, "新宿区", id, name).replace("false,1,0,,,", "true,1,0,1,0,");
+    }
+    std::fs::write(dir.join("abr.csv"), csv).unwrap();
+    let standard = jgeocode_builder::build(dir).unwrap().bytes;
+    let mut compact = std::io::Cursor::new(Vec::new());
+    jgeocode_builder::build_compact(dir, &mut compact, &mut std::io::sink()).unwrap();
+    for (bytes, full) in [(&standard, true), (compact.get_ref(), false)] {
+        let dict = Dict::open_verified(bytes).unwrap();
+        let check = |input: &str, level, matched: &str, residual: &str| {
+            COUNT.store(0, Relaxed);
+            let r = dict.geocode(input);
+            assert_eq!(COUNT.load(Relaxed), 0);
+            assert_eq!(r.warnings.contains(W::SCAN_TRUNCATED), input.len() > 512);
+            let GeocodeStatus::Resolved(a) = r.status else {
+                panic!("unexpected status")
+            };
+            assert_eq!(a.match_level, level);
+            assert_eq!(a.matched_raw, matched);
+            assert_eq!(a.residual, residual);
+        };
+        for len in [511, 512] {
+            let input = format!("{}新宿区試験町", " ".repeat(len - 18));
+            check(&input, MatchLevel::Town, &input, "");
+        }
+        for pad in [492, 493, 494] {
+            let prefix = format!("{}新宿区", " ".repeat(pad));
+            for tail in ["試験町東", "試験町東1-1"] {
+                check(
+                    &format!("{prefix}{tail}"),
+                    MatchLevel::Municipality,
+                    &prefix,
+                    tail,
+                );
+            }
+        }
+        for building in [String::new(), "建物".repeat(100)] {
+            let input = format!("新宿区試験町東1-1{building}");
+            if full {
+                check(&input, MatchLevel::Rsdt, "新宿区試験町東1-1", &building);
+            } else {
+                check(
+                    &input,
+                    MatchLevel::Town,
+                    "新宿区試験町東",
+                    &format!("1-1{building}"),
+                );
+            }
+        }
+    }
+}
+
+// Run under the same single allocation counter as the other hot-path checks.
+fn check_town_routes(dir: &std::path::Path) {
+    let header = include_str!("../../../eval/fixtures/mini_dict/abr.csv")
+        .lines()
+        .next()
+        .unwrap();
+    for n in [1, 21, 63, 64, 65, 129] {
+        let mut csv = format!("{header}\n");
+        let mut add = |id, name: &str, block| {
+            csv += &format!(
+                "131041,東京都,,新宿区,,{id},{name},false,{block},0,,,350000000,1390000000,350001000,1390002000,,\n"
+            );
+        };
+        // A shorter alias stem emits ID 1 before the canonical spelling.
+        add(1, "本町一丁目,旧本町,1,本町", 1);
+        for id in 2..=n {
+            add(id, "本町一丁目,本町,1,", 1);
+            add(200 + id, "西町,,,", 1);
+            add(400 + id, "大字南町,,,", 1);
+        }
+        add(201, "元町,,,西町", 1);
+        add(401, "南町,,,", 2);
+        std::fs::write(dir.join("abr.csv"), csv).unwrap();
+        let standard = jgeocode_builder::build(dir).unwrap().bytes;
+        let mut compact = std::io::Cursor::new(Vec::new());
+        jgeocode_builder::build_compact(dir, &mut compact, &mut std::io::sink()).unwrap();
+        for bytes in [&standard, compact.get_ref()] {
+            let dict = Dict::open_verified(bytes).unwrap();
+            let query = |input: &'static str| {
+                COUNT.store(0, Relaxed);
+                let result = dict.geocode(input);
+                assert_eq!(COUNT.load(Relaxed), 0);
+                result
+            };
+            let r = query("新宿区本町一丁目1");
+            assert!(!r.warnings.contains(W::ALIAS_MATCHED));
+            if n == 1 {
+                assert!(matches!(r.status, GeocodeStatus::Resolved(_)));
+                continue;
+            }
+            let GeocodeStatus::Ambiguous(a) = r.status else {
+                panic!()
+            };
+            assert_eq!(a.total_candidate_count, n);
+            assert_eq!(a.reason, AmbiguityReason::MultipleTowns);
+            let best = a.candidates.first().unwrap();
+            assert_eq!(best.resolved.machiaza_id.unwrap().0, 1);
+            assert!(!best.warnings.contains(W::ALIAS_MATCHED));
+            let GeocodeStatus::Ambiguous(alias) = query("新宿区西町1").status else {
+                panic!()
+            };
+            assert_eq!(alias.reason, AmbiguityReason::AliasCollision);
+            let direct = query("新宿区南町1");
+            assert!(!direct.warnings.contains(W::OAZA_OMITTED));
+            assert!(
+                matches!(direct.status,GeocodeStatus::Ambiguous(a) if a.total_candidate_count==n)
+            );
+        }
+    }
+}
+
+fn check_branched_blocks() {
+    let entry = |branch, number| {
+        row(131041, "新宿区", 1, "試験町")
+            .replace("false,1,0,,,", &format!("true,1,{branch},{number},0,"))
+    };
+    let ordinary = entry(0, 2);
+    let branched = entry(2, 3);
+    let both = format!("{ordinary}{branched}");
+    let other = format!("{}{branched}", entry(0, 9));
+    for (rows, tail, sub, number, residual, conflict) in [
+        (&branched, "1-2-3", Some(2), Some(3), "", false),
+        (&branched, "1-2", Some(2), None, "", false),
+        (
+            &branched,
+            "1-2-3-101号室",
+            Some(2),
+            Some(3),
+            "101号室",
+            false,
+        ),
+        (&branched, "1-2-3号室", Some(2), None, "3号室", false),
+        (&ordinary, "1-2", None, Some(2), "", false),
+        (&both, "1-2", None, Some(2), "", true),
+        (&both, "1-2-3", None, Some(2), "3", true),
+        (&both, "1番2号", None, Some(2), "", false),
+        (&both, "1-2番3号", Some(2), Some(3), "", false),
+        (&other, "1-2-3", Some(2), Some(3), "", false),
+    ] {
+        let bytes = fixture(rows).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        let input = format!("新宿区試験町{tail}");
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode(&input);
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Resolved(a) = result.status else {
+            panic!("{tail}")
+        };
+        assert_eq!(a.block_num, Some(1), "{tail}");
+        assert_eq!(a.block_sub, sub, "{tail}");
+        assert_eq!(a.rsdt_num, number, "{tail}");
+        assert_eq!(
+            a.match_level,
+            if number.is_some() {
+                MatchLevel::Rsdt
+            } else {
+                MatchLevel::Block
+            }
+        );
+        assert_eq!(a.residual, residual, "{tail}");
+        assert_eq!(
+            result.warnings.contains(W::BLOCK_INTERPRETATION_CONFLICT),
+            conflict,
+            "{tail}"
+        );
+        assert!(
+            !result
+                .warnings
+                .intersects(W::BLOCK_NOT_FOUND | W::RSDT_NOT_FOUND)
+        );
+    }
+}
+
+fn check_duplicate_municipalities() {
+    // Omitting the ward and matching the ward alone emit the same ID.
+    for (id, town, query, level) in [
+        (1, "本町", "試験区未知町", MatchLevel::Municipality),
+        (1, "本町", "試験区", MatchLevel::Municipality),
+        (1, "本町", "試験区試験区本町1", MatchLevel::Block),
+        (0, "", "試験区1", MatchLevel::Block),
+    ] {
+        let body = row(131016, "試験区", id, town).replace("試験区,,", "試験区,試験区,");
+        let bytes = fixture(&body).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode(query);
+        assert_eq!(COUNT.load(Relaxed), 0);
+        assert!(
+            matches!(result.status, GeocodeStatus::Resolved(a) if a.match_level == level),
+            "{query}"
+        );
+    }
+    for n in [2, 32, 33] {
+        let mut body = String::new();
+        for code in (130000..140000)
+            .filter(|&v| jgeocode_format::validate_lg_code(v))
+            .take(n)
+        {
+            body += &row(code, "試験区", 1, "本町").replace("試験区,,", "試験区,試験区,");
+        }
+        let bytes = fixture(&body).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let result = dict.geocode("試験区");
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Ambiguous(a) = result.status else {
+            panic!("distinct municipalities must remain ambiguous");
+        };
+        assert_eq!(a.reason, AmbiguityReason::MultipleMunicipalities);
+        assert_eq!(usize::from(a.total_candidate_count), n);
+        assert_eq!(a.candidates.len(), n.min(16));
+    }
+}
+
+fn check_municipalities_and_unnamed_towns() {
+    for n in [63, 64, 65, 129] {
+        for (many, other) in [(131016, 141011), (141011, 131016)] {
+            let mut body = String::new();
+            for id in 1..n {
+                body += &row(many, "試験市", id, "本町");
+            }
+            // The lone municipality either arrives last or is outranked.
+            let other_row = row(other, "試験市", 1, "本町").replace("false,1,", "false,2,");
+            let bytes = fixture(&format!("{body}{other_row}")).unwrap().bytes;
+            let dict = Dict::open_verified(&bytes).unwrap();
+            COUNT.store(0, Relaxed);
+            let r = dict.geocode("試験市本町1");
+            assert_eq!(COUNT.load(Relaxed), 0);
+            assert!(
+                matches!(r.status,GeocodeStatus::Ambiguous(a) if a.reason==AmbiguityReason::MultipleMunicipalities && u32::from(a.total_candidate_count)==n)
+            );
+        }
+        let mut body = String::new();
+        for id in 1..n {
+            body += &row(131016, "試験市", id, "本町").replace("false,1,", "false,2,");
+        }
+        body += &row(141011, "試験市本町", 0, "");
+        let bytes = fixture(&body).unwrap().bytes;
+        let dict = Dict::open_verified(&bytes).unwrap();
+        COUNT.store(0, Relaxed);
+        let r = dict.geocode("試験市本町1");
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let GeocodeStatus::Ambiguous(a) = r.status else {
+            panic!()
+        };
+        assert_eq!(a.reason, AmbiguityReason::MultipleMunicipalities);
+        assert_eq!(u32::from(a.total_candidate_count), n);
+        assert_eq!(a.candidates.len(), 16);
+        let first = &a.candidates.first().unwrap().resolved;
+        assert_eq!(first.lg_code, 141011);
+        assert_eq!(first.match_level, MatchLevel::Block);
     }
 }

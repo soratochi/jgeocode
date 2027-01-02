@@ -65,8 +65,8 @@ pub enum MatchLevel {
     Prefecture = 1,
     Municipality = 2,
     Town = 3,  // 大字・町丁目（ABR町字ID確定）
-    Block = 4, // 街区符号 または 地番親番号
-    Rsdt = 5,  // 住居番号（号）または 地番枝番まで確定
+    Block = 4, // 街区符号または地番まで確定（いずれも枝番は block_sub）
+    Rsdt = 5,  // 住居表示の住居番号（rsdt_num）まで確定
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -129,6 +129,8 @@ const PREF_INFERRED              = 1 << 0;  // 県名省略キー経由で照合
         const SUSPICIOUS_BOUNDARY        = 1 << 11; // 町字末尾の区切りが不自然
         const INVISIBLE_CHAR_STRIPPED    = 1 << 12; // 制御文字・不可視文字を除去
         const WARD_INFERRED              = 1 << 13; // 政令市区名省略を補完
+        const BLOCK_INTERPRETATION_CONFLICT = 1 << 15; // 枝付き街区にも一致し、通常の住居番号を優先
+        const SCAN_TRUNCATED             = 1 << 16; // 原文の走査上限を超えたため末尾は未検査
     }
 }
 pub struct FallbackPolicy {
