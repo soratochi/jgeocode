@@ -121,22 +121,103 @@ fn polygon(v: &Value) -> Result<Polygon> {
             .orient(Direction::Default),
     )
 }
+fn collinear(ring: &LineString) -> bool {
+    let mut points = ring
+        .coords()
+        .map(|p| ((p.x * 1e7).round() as i128, (p.y * 1e7).round() as i128));
+    let Some((x, y)) = points.next() else {
+        return true;
+    };
+    let Some((u, v)) = points.find(|&p| p != (x, y)) else {
+        return true;
+    };
+    points.all(|(a, b)| (a - x) * (v - y) == (b - y) * (u - x))
+}
+
 fn checked_shape(p: &Polygon) -> Result<Shape> {
+    use geo::{Relate, coordinate_position::CoordPos::OnBoundary, dimensions::Dimensions};
+    if collinear(p.exterior()) {
+        return Err("zero-area exterior ring".into());
+    }
     // The signed area of a crossed ring can cancel even when both lobes
     // contain land. Measure after even-odd overlay, excluding holes.
     let empty = MultiPolygon(vec![]);
     let shape = p.union(&empty);
-    let area = if p.interiors().is_empty() {
-        shape.unsigned_area()
-    } else {
-        Polygon::new(p.exterior().clone(), vec![])
+    if p.interiors().is_empty() {
+        if shape.unsigned_area() == 0.0 {
+            return Err("zero-area exterior ring".into());
+        }
+        return Ok(shape);
+    }
+    // Overlay uses a local floating-point grid per ring. Compare the noded
+    // faces on the same E7 grid, without changing the output geometry.
+    let faces = |ring: &LineString| {
+        Polygon::new(ring.clone(), vec![])
             .union(&empty)
-            .unsigned_area()
+            .map_coords(|p| Coord {
+                x: (p.x * 1e7).round(),
+                y: (p.y * 1e7).round(),
+            })
     };
-    if area == 0.0 {
+    let outer = faces(p.exterior());
+    if outer.unsigned_area() == 0.0 {
         return Err("zero-area exterior ring".into());
     }
+    for ring in p.interiors() {
+        if collinear(ring) {
+            continue;
+        }
+        let hole = faces(ring);
+        if hole.unsigned_area() == 0.0 {
+            continue;
+        }
+        let relation = outer.relate(&hole);
+        if !relation.is_covers() {
+            return Err("hole outside exterior ring".into());
+        }
+        if relation.get(OnBoundary, OnBoundary) == Dimensions::OneDimensional {
+            return Err("hole shares exterior edge".into());
+        }
+    }
+    if shape.unsigned_area() == 0.0 {
+        return Err("empty polygon after holes".into());
+    }
     Ok(shape)
+}
+
+#[test]
+fn hole_contact_and_concave_exterior() {
+    let shell = json!([
+        [139, 35],
+        [142, 35],
+        [142, 38],
+        [141, 38],
+        [141, 36],
+        [140, 36],
+        [140, 38],
+        [139, 38],
+        [139, 35]
+    ]);
+    let check = |hole: Value| checked_shape(&polygon(&json!([shell, hole])).unwrap());
+    // All vertices are inside but the top edge crosses the notch.
+    assert!(
+        check(json!([
+            [139.5, 37],
+            [141.5, 37],
+            [140.5, 35.5],
+            [139.5, 37]
+        ]))
+        .is_err()
+    );
+    assert!(check(json!([[139, 36], [139.5, 36], [139.5, 37], [139, 36]])).is_ok());
+    assert!(check(json!([[139, 36], [139.5, 36], [139, 37], [139, 36]])).is_err());
+    assert!(check(shell.clone()).is_err());
+}
+
+#[test]
+fn small_non_collinear_exterior_survives() {
+    let ring = json!([[139, 35], [139.0000001, 35], [139, 35.0000001], [139, 35]]);
+    assert!(checked_shape(&polygon(&json!([ring])).unwrap()).is_ok());
 }
 
 #[test]
