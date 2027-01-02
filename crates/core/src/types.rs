@@ -65,8 +65,8 @@ pub enum MatchLevel {
     Prefecture = 1,
     Municipality = 2,
     Town = 3,  // 大字・町丁目（ABR町字ID確定）
-    Block = 4, // 街区符号 または 地番親番号
-    Rsdt = 5,  // 住居番号（号）または 地番枝番まで確定
+    Block = 4, // 街区符号または地番まで確定（いずれも枝番は block_sub）
+    Rsdt = 5,  // 住居表示の住居番号（rsdt_num）まで確定
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
