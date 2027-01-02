@@ -407,7 +407,18 @@ impl View<'_> {
             if s.rest(end).starts_with(' ') {
                 end += 1
             }
-            for &m in values {
+            // One terminal shares the match end and flags. Ward omission and
+            // ward-only keys can repeat an ID, even in existing dictionaries.
+            // Count it once before applying the municipality limit.
+            let sorted = values.is_sorted();
+            let mut previous = None;
+            for (i, &m) in values.iter().enumerate() {
+                if previous == Some(m)
+                    || (!sorted && values.get(..i).is_some_and(|seen| seen.contains(&m)))
+                {
+                    continue;
+                }
+                previous = Some(m);
                 if self.lg.get(m as usize).is_some() {
                     let candidate = MuniCand { m, end, w };
                     if munis.fixed.is_full() {
