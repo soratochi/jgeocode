@@ -325,6 +325,11 @@ impl View<'_> {
                 }
             }
         }
+        // A town ending at the scan limit may extend into unscanned input.
+        // Suppress shorter prefixes too, leaving the municipality fallback.
+        if best.0 && !s.complete(best.1) {
+            return;
+        }
         if !best.0 && starts(s.rest(m.end)) {
             if let Some(&t) = self.empty.get(m.m as usize).filter(|&&t| t != u32::MAX) {
                 emit(TownCand {

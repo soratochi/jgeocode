@@ -158,6 +158,7 @@ fn zero_alloc() {
         .bytes;
     let mut fc = std::io::Cursor::new(Vec::new());
     jgeocode_builder::build_compact(&dir, &mut fc, &mut std::io::sink()).unwrap();
+    check_scan_limit(&dir);
     check_town_routes(&dir);
     check_municipalities_and_unnamed_towns();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -259,6 +260,64 @@ fn zero_alloc() {
                     ));
                 }
                 assert_eq!(COUNT.load(Relaxed), 0)
+            }
+        }
+    }
+}
+
+fn check_scan_limit(dir: &std::path::Path) {
+    let header = include_str!("../../../eval/fixtures/mini_dict/abr.csv")
+        .lines()
+        .next()
+        .unwrap();
+    let mut csv = format!("{header}\n");
+    for (id, name) in [(1, "試験"), (2, "試験町"), (3, "試験町東")] {
+        csv += &row(131041, "新宿区", id, name).replace("false,1,0,,,", "true,1,0,1,0,");
+    }
+    std::fs::write(dir.join("abr.csv"), csv).unwrap();
+    let standard = jgeocode_builder::build(dir).unwrap().bytes;
+    let mut compact = std::io::Cursor::new(Vec::new());
+    jgeocode_builder::build_compact(dir, &mut compact, &mut std::io::sink()).unwrap();
+    for (bytes, full) in [(&standard, true), (compact.get_ref(), false)] {
+        let dict = Dict::open_verified(bytes).unwrap();
+        let check = |input: &str, level, matched: &str, residual: &str| {
+            COUNT.store(0, Relaxed);
+            let r = dict.geocode(input);
+            assert_eq!(COUNT.load(Relaxed), 0);
+            assert_eq!(r.warnings.contains(W::SCAN_TRUNCATED), input.len() > 512);
+            let GeocodeStatus::Resolved(a) = r.status else {
+                panic!("unexpected status")
+            };
+            assert_eq!(a.match_level, level);
+            assert_eq!(a.matched_raw, matched);
+            assert_eq!(a.residual, residual);
+        };
+        for len in [511, 512] {
+            let input = format!("{}新宿区試験町", " ".repeat(len - 18));
+            check(&input, MatchLevel::Town, &input, "");
+        }
+        for pad in [492, 493, 494] {
+            let prefix = format!("{}新宿区", " ".repeat(pad));
+            for tail in ["試験町東", "試験町東1-1"] {
+                check(
+                    &format!("{prefix}{tail}"),
+                    MatchLevel::Municipality,
+                    &prefix,
+                    tail,
+                );
+            }
+        }
+        for building in [String::new(), "建物".repeat(100)] {
+            let input = format!("新宿区試験町東1-1{building}");
+            if full {
+                check(&input, MatchLevel::Rsdt, "新宿区試験町東1-1", &building);
+            } else {
+                check(
+                    &input,
+                    MatchLevel::Town,
+                    "新宿区試験町東",
+                    &format!("1-1{building}"),
+                );
             }
         }
     }
