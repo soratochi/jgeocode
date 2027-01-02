@@ -135,7 +135,7 @@ target/release/jgeocode bench --mode reverse --json tmp/standard.jagc
 
 ### CLI オプションと終了コード
 
-引数の一覧は `jgeocode --help` または各コマンドの `--help` で確認できる。以下は共通ヘルプの用法。
+引数の一覧は `jgeocode --help` または各コマンドの `--help` で確認できる。`--` 以降は位置引数として扱うため、`jgeocode forward mini.jagc -- --help` は文字列 `--help` を検索する。未知のコマンドは `--version` や `-V` を付けても終了コード 1 になる。以下は共通ヘルプの用法。
 
 ```text
 jgeocode — オフライン日本住所検索
