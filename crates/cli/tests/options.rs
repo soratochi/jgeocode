@@ -119,6 +119,24 @@ fn polygon_and_multipolygon_require_closed_rings() {
     };
     for shape in [&polygon, &multi] {
         check(shape, None);
+        for (ring, error) in [
+            (
+                json!([[139, 35, "a"], [139.1, 35], [139.2, 35.1], [139, 35, "b"]]),
+                "invalid extra coordinate",
+            ),
+            (
+                json!([[139, 35], [139.1, 35], [139.2, 35], [139, 35]]),
+                "zero-area exterior ring",
+            ),
+        ] {
+            let mut bad = shape.clone();
+            if bad["type"] == "MultiPolygon" {
+                bad["coordinates"][1][0] = ring;
+            } else {
+                bad["coordinates"][0] = ring;
+            }
+            check(&bad, Some(error));
+        }
         for index in [0, 1] {
             let mut open = shape.clone();
             let rings = if open["type"] == "MultiPolygon" {
